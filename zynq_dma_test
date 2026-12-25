@@ -1,0 +1,463 @@
+/******************************************************************************
+ * File: main.c
+ *
+ * Project:
+ * ZYNQ-7000 AXI Central DMA DDR-to-DDR Transfer
+ *
+ * Description:
+ * 1. Initialize AXI CDMA
+ * 2. Write test data to source DDR
+ * 3. Clear destination DDR
+ * 4. Flush CPU caches
+ * 5. Transfer 4096 bytes using AXI CDMA
+ * 6. Poll for completion
+ * 7. Invalidate destination cache
+ * 8. Verify transferred data
+ *
+ * Configuration:
+ * - ZYNQ-7000
+ * - Standalone bare-metal BSP
+ * - AXI CDMA Simple Mode
+ * - Scatter-Gather disabled
+ *
+ ******************************************************************************/
+
+#include "xparameters.h"
+#include "xaxicdma.h"
+#include "xaxicdma_hw.h"
+#include "xil_cache.h"
+#include "xil_printf.h"
+#include "xstatus.h"
+#include "xil_types.h"
+
+/*-----------------------------------------------------------
+ * CDMA device ID
+ *----------------------------------------------------------*/
+
+#define CDMA_DEVICE_ID XPAR_AXICDMA_0_DEVICE_ID
+
+/*-----------------------------------------------------------
+ * DDR buffer addresses
+ *
+ * IMPORTANT:
+ * Reserve these regions in the linker/platform memory map.
+ * Verify they exist on your board.
+ *----------------------------------------------------------*/
+
+#define SRC_DDR_ADDR  0x10000000U
+#define DST_DDR_ADDR  0x10010000U
+
+/*-----------------------------------------------------------
+ * Transfer configuration
+ *----------------------------------------------------------*/
+
+#define TRANSFER_SIZE 4096U
+
+#define WORD_COUNT (TRANSFER_SIZE / sizeof(u32))
+
+/*
+ * Software polling timeout.
+ * This is a loop count, not a fixed time in milliseconds.
+ */
+
+#define CDMA_TIMEOUT 10000000U
+
+/*-----------------------------------------------------------
+ * Global CDMA instance
+ *----------------------------------------------------------*/
+
+static XAxiCdma CdmaInstance;
+
+/*-----------------------------------------------------------
+ * Function prototypes
+ *----------------------------------------------------------*/
+
+static int InitializeCdma(void);
+
+static void InitializeSourceBuffer(void);
+
+static void InitializeDestinationBuffer(void);
+
+static int StartCdmaTransfer(void);
+
+static int VerifyTransfer(void);
+
+static void PrintBufferSamples(void);
+
+/*-----------------------------------------------------------
+ * Initialize AXI CDMA
+ *----------------------------------------------------------*/
+
+static int InitializeCdma(void)
+{
+    XAxiCdma_Config *ConfigPtr;
+    int Status;
+
+    xil_printf("\r\nInitializing AXI CDMA...\r\n");
+
+    /*
+     * Find the CDMA configuration.
+     */
+
+    ConfigPtr = XAxiCdma_LookupConfig(CDMA_DEVICE_ID);
+
+    if (ConfigPtr == NULL)
+    {
+        xil_printf("ERROR: CDMA configuration not found\r\n");
+        return XST_FAILURE;
+    }
+
+    /*
+     * Initialize the CDMA driver.
+     */
+
+    Status = XAxiCdma_CfgInitialize(
+                 &CdmaInstance,
+                 ConfigPtr,
+                 ConfigPtr->BaseAddress);
+
+    if (Status != XST_SUCCESS)
+    {
+        xil_printf("ERROR: CDMA initialization failed\r\n");
+        return XST_FAILURE;
+    }
+
+    /*
+     * This application uses polling.
+     * Disable CDMA interrupts.
+     */
+
+    XAxiCdma_IntrDisable(
+        &CdmaInstance,
+        XAXICDMA_XR_IRQ_ALL_MASK);
+
+    /*
+     * Confirm that the hardware is configured
+     * for Simple DMA mode.
+     */
+
+    if (XAxiCdma_IsSimpleMode(&CdmaInstance) == 0)
+    {
+        xil_printf("ERROR: CDMA is not in Simple Mode\r\n");
+        return XST_FAILURE;
+    }
+
+    xil_printf("AXI CDMA initialized successfully\r\n");
+
+    return XST_SUCCESS;
+}
+
+/*-----------------------------------------------------------
+ * Write test pattern to source DDR
+ *----------------------------------------------------------*/
+
+static void InitializeSourceBuffer(void)
+{
+    volatile u32 *SourcePtr =
+        (volatile u32 *)SRC_DDR_ADDR;
+
+    u32 Index;
+
+    xil_printf("\r\nWriting source DDR buffer...\r\n");
+
+    for (Index = 0; Index < WORD_COUNT; Index++)
+    {
+        SourcePtr[Index] = 0xA5000000U + Index;
+    }
+
+    /*
+     * Flush the source data cache.
+     *
+     * Ensures CPU writes reach DDR before CDMA reads.
+     */
+
+    Xil_DCacheFlushRange(
+        (INTPTR)SRC_DDR_ADDR,
+        TRANSFER_SIZE);
+
+    xil_printf("Source DDR initialized\r\n");
+}
+
+/*-----------------------------------------------------------
+ * Clear destination DDR
+ *----------------------------------------------------------*/
+
+static void InitializeDestinationBuffer(void)
+{
+    volatile u32 *DestinationPtr =
+        (volatile u32 *)DST_DDR_ADDR;
+
+    u32 Index;
+
+    xil_printf("\r\nClearing destination DDR buffer...\r\n");
+
+    for (Index = 0; Index < WORD_COUNT; Index++)
+    {
+        DestinationPtr[Index] = 0x00000000U;
+    }
+
+    /*
+     * Flush destination cache.
+     *
+     * Ensures dirty cache lines cannot later overwrite
+     * the data written by the CDMA.
+     */
+
+    Xil_DCacheFlushRange(
+        (INTPTR)DST_DDR_ADDR,
+        TRANSFER_SIZE);
+
+    xil_printf("Destination DDR cleared\r\n");
+}
+
+/*-----------------------------------------------------------
+ * Perform DDR-to-DDR CDMA transfer
+ *----------------------------------------------------------*/
+
+static int StartCdmaTransfer(void)
+{
+    int Status;
+    u32 Timeout;
+    u32 DmaStatus;
+
+    xil_printf("\r\nStarting AXI CDMA transfer...\r\n");
+
+    xil_printf("Source      : 0x%08x\r\n",
+               SRC_DDR_ADDR);
+
+    xil_printf("Destination : 0x%08x\r\n",
+               DST_DDR_ADDR);
+
+    xil_printf("Length      : %d bytes\r\n",
+               TRANSFER_SIZE);
+
+    /*
+     * Check CDMA is not busy.
+     */
+
+    if (XAxiCdma_IsBusy(&CdmaInstance))
+    {
+        xil_printf("ERROR: CDMA is busy\r\n");
+        return XST_FAILURE;
+    }
+
+    /*
+     * Start DMA transfer.
+     *
+     * Source DDR -> Destination DDR
+     *
+     * Callback is NULL because polling is used.
+     */
+
+    Status = XAxiCdma_SimpleTransfer(
+                 &CdmaInstance,
+                 (UINTPTR)SRC_DDR_ADDR,
+                 (UINTPTR)DST_DDR_ADDR,
+                 TRANSFER_SIZE,
+                 NULL,
+                 NULL);
+
+    if (Status != XST_SUCCESS)
+    {
+        xil_printf("ERROR: CDMA transfer start failed\r\n");
+        return XST_FAILURE;
+    }
+
+    /*
+     * Wait for DMA completion.
+     */
+
+    Timeout = CDMA_TIMEOUT;
+
+    while (XAxiCdma_IsBusy(&CdmaInstance))
+    {
+        if (Timeout == 0U)
+        {
+            xil_printf("ERROR: CDMA timeout\r\n");
+            return XST_FAILURE;
+        }
+
+        Timeout--;
+    }
+
+    /*
+     * Check CDMA status register.
+     */
+
+    DmaStatus = XAxiCdma_ReadReg(
+                    CdmaInstance.BaseAddr,
+                    XAXICDMA_SR_OFFSET);
+
+    xil_printf("CDMA status register: 0x%08x\r\n",
+               DmaStatus);
+
+    /*
+     * Check DMA error bits.
+     */
+
+    if ((DmaStatus & XAXICDMA_SR_ERR_ALL_MASK) != 0U)
+    {
+        xil_printf("ERROR: CDMA reported transfer error\r\n");
+        return XST_FAILURE;
+    }
+
+    /*
+     * Invalidate destination cache.
+     *
+     * Ensures CPU reads the new DDR data
+     * written by the CDMA.
+     */
+
+    Xil_DCacheInvalidateRange(
+        (INTPTR)DST_DDR_ADDR,
+        TRANSFER_SIZE);
+
+    xil_printf("AXI CDMA transfer completed\r\n");
+
+    return XST_SUCCESS;
+}
+
+/*-----------------------------------------------------------
+ * Verify destination DDR
+ *----------------------------------------------------------*/
+
+static int VerifyTransfer(void)
+{
+    volatile u32 *SourcePtr =
+        (volatile u32 *)SRC_DDR_ADDR;
+
+    volatile u32 *DestinationPtr =
+        (volatile u32 *)DST_DDR_ADDR;
+
+    u32 Index;
+
+    xil_printf("\r\nVerifying DDR data...\r\n");
+
+    for (Index = 0; Index < WORD_COUNT; Index++)
+    {
+        if (SourcePtr[Index] != DestinationPtr[Index])
+        {
+            xil_printf(
+                "Mismatch at word %d\r\n",
+                Index);
+
+            xil_printf(
+                "Source      : 0x%08x\r\n",
+                SourcePtr[Index]);
+
+            xil_printf(
+                "Destination : 0x%08x\r\n",
+                DestinationPtr[Index]);
+
+            return XST_FAILURE;
+        }
+    }
+
+    xil_printf("All %d words verified successfully\r\n",
+               WORD_COUNT);
+
+    return XST_SUCCESS;
+}
+
+/*-----------------------------------------------------------
+ * Print first 8 words
+ *----------------------------------------------------------*/
+
+static void PrintBufferSamples(void)
+{
+    volatile u32 *SourcePtr =
+        (volatile u32 *)SRC_DDR_ADDR;
+
+    volatile u32 *DestinationPtr =
+        (volatile u32 *)DST_DDR_ADDR;
+
+    u32 Index;
+
+    xil_printf("\r\nSample DDR Data:\r\n");
+
+    xil_printf("Index       Source       Destination\r\n");
+
+    for (Index = 0; Index < 8U; Index++)
+    {
+        xil_printf(
+            "%d           0x%08x   0x%08x\r\n",
+            Index,
+            SourcePtr[Index],
+            DestinationPtr[Index]);
+    }
+}
+
+/*-----------------------------------------------------------
+ * Main function
+ *----------------------------------------------------------*/
+
+int main(void)
+{
+    int Status;
+
+    xil_printf("\r\n");
+    xil_printf("====================================\r\n");
+    xil_printf(" ZYNQ AXI CDMA DDR TRANSFER TEST\r\n");
+    xil_printf("====================================\r\n");
+
+    /*
+     * Step 1: Initialize CDMA.
+     */
+
+    Status = InitializeCdma();
+
+    if (Status != XST_SUCCESS)
+    {
+        xil_printf("CDMA initialization failed\r\n");
+        return XST_FAILURE;
+    }
+
+    /*
+     * Step 2: Write source DDR.
+     */
+
+    InitializeSourceBuffer();
+
+    /*
+     * Step 3: Clear destination DDR.
+     */
+
+    InitializeDestinationBuffer();
+
+    /*
+     * Step 4: Start CDMA transfer.
+     */
+
+    Status = StartCdmaTransfer();
+
+    if (Status != XST_SUCCESS)
+    {
+        xil_printf("CDMA transfer failed\r\n");
+        return XST_FAILURE;
+    }
+
+    /*
+     * Step 5: Verify copied DDR data.
+     */
+
+    Status = VerifyTransfer();
+
+    if (Status != XST_SUCCESS)
+    {
+        xil_printf("\r\nDDR TRANSFER FAILED\r\n");
+        return XST_FAILURE;
+    }
+
+    /*
+     * Step 6: Print sample data.
+     */
+
+    PrintBufferSamples();
+
+    xil_printf("\r\n");
+    xil_printf("====================================\r\n");
+    xil_printf(" DDR TRANSFER TEST PASSED\r\n");
+    xil_printf("====================================\r\n");
+
+    return XST_SUCCESS;
+}
