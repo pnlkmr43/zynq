@@ -1,463 +1,306 @@
 /******************************************************************************
  * File: main.c
- *
- * Project:
- * ZYNQ-7000 AXI Central DMA DDR-to-DDR Transfer
+ * Project: ZYNQ-7000 AXI DMA + AXI4-Stream Data FIFO DDR-to-DDR Transfer
  *
  * Description:
- * 1. Initialize AXI CDMA
+ * 1. Initialize AXI DMA (MM2S and S2MM)
  * 2. Write test data to source DDR
  * 3. Clear destination DDR
  * 4. Flush CPU caches
- * 5. Transfer 4096 bytes using AXI CDMA
- * 6. Poll for completion
+ * 5. Start S2MM first, then MM2S, transferring 4096 bytes via AXIS FIFO
+ * 6. Poll both channels for completion and check error status
  * 7. Invalidate destination cache
- * 8. Verify transferred data
+ * 8. Verify transferred data and print sample words
  *
- * Configuration:
- * - ZYNQ-7000
- * - Standalone bare-metal BSP
- * - AXI CDMA Simple Mode
- * - Scatter-Gather disabled
+ * Configuration: ZYNQ-7000, standalone bare-metal BSP, AXI DMA simple mode,
+ * scatter-gather disabled. MM2S M_AXIS -> AXIS Data FIFO S_AXIS;
+ * AXIS Data FIFO M_AXIS -> S2MM S_AXIS. FIFO must preserve TLAST.
  *
+ * IMPORTANT: Both DDR regions below MUST be accessible, reserved, and excluded
+ * from the application image, stack, heap, and other DMA users. Addresses are
+ * copied from the supplied AXI CDMA example, not validated for your board.
  ******************************************************************************/
-
 #include "xparameters.h"
-#include "xaxicdma.h"
-#include "xaxicdma_hw.h"
+#include "xaxidma.h"
+#include "xaxidma_hw.h"
 #include "xil_cache.h"
 #include "xil_printf.h"
 #include "xstatus.h"
 #include "xil_types.h"
 
 /*-----------------------------------------------------------
- * CDMA device ID
+ * AXI DMA device ID (classic Zynq-7000 standalone BSP)
  *----------------------------------------------------------*/
-
-#define CDMA_DEVICE_ID XPAR_AXICDMA_0_DEVICE_ID
+#define DMA_DEVICE_ID XPAR_AXIDMA_0_DEVICE_ID
 
 /*-----------------------------------------------------------
- * DDR buffer addresses
- *
- * IMPORTANT:
- * Reserve these regions in the linker/platform memory map.
- * Verify they exist on your board.
+ * DDR physical addresses: same as original CDMA test
  *----------------------------------------------------------*/
-
 #define SRC_DDR_ADDR  0x10000000U
 #define DST_DDR_ADDR  0x10010000U
 
 /*-----------------------------------------------------------
  * Transfer configuration
  *----------------------------------------------------------*/
-
 #define TRANSFER_SIZE 4096U
-
 #define WORD_COUNT (TRANSFER_SIZE / sizeof(u32))
-
-/*
- * Software polling timeout.
- * This is a loop count, not a fixed time in milliseconds.
- */
-
-#define CDMA_TIMEOUT 10000000U
+#define DMA_TIMEOUT 10000000U /* loop iterations, not milliseconds */
 
 /*-----------------------------------------------------------
- * Global CDMA instance
+ * Global DMA instance
  *----------------------------------------------------------*/
-
-static XAxiCdma CdmaInstance;
+static XAxiDma DmaInstance;
 
 /*-----------------------------------------------------------
  * Function prototypes
  *----------------------------------------------------------*/
-
-static int InitializeCdma(void);
-
+static int InitializeDma(void);
 static void InitializeSourceBuffer(void);
-
 static void InitializeDestinationBuffer(void);
-
-static int StartCdmaTransfer(void);
-
+static int StartDmaTransfer(void);
 static int VerifyTransfer(void);
-
 static void PrintBufferSamples(void);
+static void PrintDmaStatus(void);
 
 /*-----------------------------------------------------------
- * Initialize AXI CDMA
+ * Print AXI DMA status registers for both channels
  *----------------------------------------------------------*/
-
-static int InitializeCdma(void)
+static void PrintDmaStatus(void)
 {
-    XAxiCdma_Config *ConfigPtr;
+    u32 Mm2sStatus = XAxiDma_ReadReg(DmaInstance.RegBase,
+                          XAXIDMA_TX_OFFSET + XAXIDMA_SR_OFFSET);
+    u32 S2mmStatus = XAxiDma_ReadReg(DmaInstance.RegBase,
+                          XAXIDMA_RX_OFFSET + XAXIDMA_SR_OFFSET);
+    xil_printf("MM2S status register: 0x%08x\r\n", Mm2sStatus);
+    xil_printf("S2MM status register: 0x%08x\r\n", S2mmStatus);
+}
+
+/*-----------------------------------------------------------
+ * Initialize AXI DMA
+ *----------------------------------------------------------*/
+static int InitializeDma(void)
+{
+    XAxiDma_Config *ConfigPtr;
     int Status;
 
-    xil_printf("\r\nInitializing AXI CDMA...\r\n");
-
-    /*
-     * Find the CDMA configuration.
-     */
-
-    ConfigPtr = XAxiCdma_LookupConfig(CDMA_DEVICE_ID);
-
-    if (ConfigPtr == NULL)
-    {
-        xil_printf("ERROR: CDMA configuration not found\r\n");
+    xil_printf("\r\nInitializing AXI DMA...\r\n");
+    ConfigPtr = XAxiDma_LookupConfig(DMA_DEVICE_ID);
+    if (ConfigPtr == NULL) {
+        xil_printf("ERROR: DMA configuration not found\r\n");
         return XST_FAILURE;
     }
 
-    /*
-     * Initialize the CDMA driver.
-     */
-
-    Status = XAxiCdma_CfgInitialize(
-                 &CdmaInstance,
-                 ConfigPtr,
-                 ConfigPtr->BaseAddress);
-
-    if (Status != XST_SUCCESS)
-    {
-        xil_printf("ERROR: CDMA initialization failed\r\n");
+    Status = XAxiDma_CfgInitialize(&DmaInstance, ConfigPtr);
+    if (Status != XST_SUCCESS) {
+        xil_printf("ERROR: DMA initialization failed\r\n");
         return XST_FAILURE;
     }
 
-    /*
-     * This application uses polling.
-     * Disable CDMA interrupts.
-     */
-
-    XAxiCdma_IntrDisable(
-        &CdmaInstance,
-        XAXICDMA_XR_IRQ_ALL_MASK);
-
-    /*
-     * Confirm that the hardware is configured
-     * for Simple DMA mode.
-     */
-
-    if (XAxiCdma_IsSimpleMode(&CdmaInstance) == 0)
-    {
-        xil_printf("ERROR: CDMA is not in Simple Mode\r\n");
+    if (XAxiDma_HasSg(&DmaInstance)) {
+        xil_printf("ERROR: AXI DMA is not in Simple Mode\r\n");
+        return XST_FAILURE;
+    }
+    if (!DmaInstance.HasMm2S || !DmaInstance.HasS2Mm) {
+        xil_printf("ERROR: Both MM2S and S2MM must be enabled\r\n");
         return XST_FAILURE;
     }
 
-    xil_printf("AXI CDMA initialized successfully\r\n");
+    /* Polling mode: disable channel interrupts. */
+    XAxiDma_IntrDisable(&DmaInstance, XAXIDMA_IRQ_ALL_MASK,
+                        XAXIDMA_DMA_TO_DEVICE);
+    XAxiDma_IntrDisable(&DmaInstance, XAXIDMA_IRQ_ALL_MASK,
+                        XAXIDMA_DEVICE_TO_DMA);
 
+    xil_printf("AXI DMA initialized successfully\r\n");
     return XST_SUCCESS;
 }
 
 /*-----------------------------------------------------------
  * Write test pattern to source DDR
  *----------------------------------------------------------*/
-
 static void InitializeSourceBuffer(void)
 {
-    volatile u32 *SourcePtr =
-        (volatile u32 *)SRC_DDR_ADDR;
-
+    volatile u32 *SourcePtr = (volatile u32 *)(UINTPTR)SRC_DDR_ADDR;
     u32 Index;
 
     xil_printf("\r\nWriting source DDR buffer...\r\n");
-
-    for (Index = 0; Index < WORD_COUNT; Index++)
-    {
+    for (Index = 0U; Index < WORD_COUNT; Index++) {
         SourcePtr[Index] = 0xA5000000U + Index;
     }
-
-    /*
-     * Flush the source data cache.
-     *
-     * Ensures CPU writes reach DDR before CDMA reads.
-     */
-
-    Xil_DCacheFlushRange(
-        (INTPTR)SRC_DDR_ADDR,
-        TRANSFER_SIZE);
-
+    Xil_DCacheFlushRange((INTPTR)SRC_DDR_ADDR, TRANSFER_SIZE);
     xil_printf("Source DDR initialized\r\n");
 }
 
 /*-----------------------------------------------------------
  * Clear destination DDR
  *----------------------------------------------------------*/
-
 static void InitializeDestinationBuffer(void)
 {
-    volatile u32 *DestinationPtr =
-        (volatile u32 *)DST_DDR_ADDR;
-
+    volatile u32 *DestinationPtr = (volatile u32 *)(UINTPTR)DST_DDR_ADDR;
     u32 Index;
 
     xil_printf("\r\nClearing destination DDR buffer...\r\n");
-
-    for (Index = 0; Index < WORD_COUNT; Index++)
-    {
+    for (Index = 0U; Index < WORD_COUNT; Index++) {
         DestinationPtr[Index] = 0x00000000U;
     }
-
-    /*
-     * Flush destination cache.
-     *
-     * Ensures dirty cache lines cannot later overwrite
-     * the data written by the CDMA.
-     */
-
-    Xil_DCacheFlushRange(
-        (INTPTR)DST_DDR_ADDR,
-        TRANSFER_SIZE);
-
+    /* Push dirty destination lines out before DMA can overwrite them. */
+    Xil_DCacheFlushRange((INTPTR)DST_DDR_ADDR, TRANSFER_SIZE);
+    Xil_DCacheInvalidateRange((INTPTR)DST_DDR_ADDR, TRANSFER_SIZE);
     xil_printf("Destination DDR cleared\r\n");
 }
 
 /*-----------------------------------------------------------
- * Perform DDR-to-DDR CDMA transfer
+ * Perform DDR -> MM2S -> AXIS Data FIFO -> S2MM -> DDR
  *----------------------------------------------------------*/
-
-static int StartCdmaTransfer(void)
+static int StartDmaTransfer(void)
 {
     int Status;
     u32 Timeout;
-    u32 DmaStatus;
+    u32 Mm2sStatus, S2mmStatus;
+    int Mm2sDone, S2mmDone;
 
-    xil_printf("\r\nStarting AXI CDMA transfer...\r\n");
+    xil_printf("\r\nStarting AXI DMA transfer through AXIS FIFO...\r\n");
+    xil_printf("Source      : 0x%08x\r\n", SRC_DDR_ADDR);
+    xil_printf("Destination : 0x%08x\r\n", DST_DDR_ADDR);
+    xil_printf("Length      : %d bytes\r\n", TRANSFER_SIZE);
 
-    xil_printf("Source      : 0x%08x\r\n",
-               SRC_DDR_ADDR);
-
-    xil_printf("Destination : 0x%08x\r\n",
-               DST_DDR_ADDR);
-
-    xil_printf("Length      : %d bytes\r\n",
-               TRANSFER_SIZE);
-
-    /*
-     * Check CDMA is not busy.
-     */
-
-    if (XAxiCdma_IsBusy(&CdmaInstance))
-    {
-        xil_printf("ERROR: CDMA is busy\r\n");
+    if (XAxiDma_Busy(&DmaInstance, XAXIDMA_DMA_TO_DEVICE) ||
+        XAxiDma_Busy(&DmaInstance, XAXIDMA_DEVICE_TO_DMA)) {
+        xil_printf("ERROR: DMA channel is busy\r\n");
         return XST_FAILURE;
     }
 
-    /*
-     * Start DMA transfer.
-     *
-     * Source DDR -> Destination DDR
-     *
-     * Callback is NULL because polling is used.
-     */
-
-    Status = XAxiCdma_SimpleTransfer(
-                 &CdmaInstance,
-                 (UINTPTR)SRC_DDR_ADDR,
-                 (UINTPTR)DST_DDR_ADDR,
-                 TRANSFER_SIZE,
-                 NULL,
-                 NULL);
-
-    if (Status != XST_SUCCESS)
-    {
-        xil_printf("ERROR: CDMA transfer start failed\r\n");
+    /* S2MM must be armed BEFORE MM2S begins sending stream data. */
+    Status = XAxiDma_SimpleTransfer(&DmaInstance,
+                 (UINTPTR)DST_DDR_ADDR, TRANSFER_SIZE,
+                 XAXIDMA_DEVICE_TO_DMA);
+    if (Status != XST_SUCCESS) {
+        xil_printf("ERROR: S2MM transfer start failed (%d)\r\n", Status);
+        PrintDmaStatus();
         return XST_FAILURE;
     }
 
-    /*
-     * Wait for DMA completion.
-     */
+    Status = XAxiDma_SimpleTransfer(&DmaInstance,
+                 (UINTPTR)SRC_DDR_ADDR, TRANSFER_SIZE,
+                 XAXIDMA_DMA_TO_DEVICE);
+    if (Status != XST_SUCCESS) {
+        xil_printf("ERROR: MM2S transfer start failed (%d)\r\n", Status);
+        PrintDmaStatus();
+        return XST_FAILURE;
+    }
 
-    Timeout = CDMA_TIMEOUT;
+    /* Poll BOTH channels. Detect errors, not just the Busy bits. */
+    Timeout = DMA_TIMEOUT;
+    while (Timeout > 0U) {
+        Mm2sStatus = XAxiDma_ReadReg(DmaInstance.RegBase,
+                            XAXIDMA_TX_OFFSET + XAXIDMA_SR_OFFSET);
+        S2mmStatus = XAxiDma_ReadReg(DmaInstance.RegBase,
+                            XAXIDMA_RX_OFFSET + XAXIDMA_SR_OFFSET);
 
-    while (XAxiCdma_IsBusy(&CdmaInstance))
-    {
-        if (Timeout == 0U)
-        {
-            xil_printf("ERROR: CDMA timeout\r\n");
+        if (((Mm2sStatus | S2mmStatus) & XAXIDMA_ERR_ALL_MASK) != 0U) {
+            xil_printf("ERROR: AXI DMA reported transfer error\r\n");
+            PrintDmaStatus();
             return XST_FAILURE;
         }
 
+        Mm2sDone = !XAxiDma_Busy(&DmaInstance, XAXIDMA_DMA_TO_DEVICE);
+        S2mmDone = !XAxiDma_Busy(&DmaInstance, XAXIDMA_DEVICE_TO_DMA);
+        if (Mm2sDone && S2mmDone) {
+            /* Verify successful end-of-transfer indications. */
+            if (((Mm2sStatus & XAXIDMA_IRQ_IOC_MASK) == 0U) ||
+                ((S2mmStatus & XAXIDMA_IRQ_IOC_MASK) == 0U)) {
+                xil_printf("ERROR: DMA became idle without IOC completion\r\n");
+                PrintDmaStatus();
+                return XST_FAILURE;
+            }
+            PrintDmaStatus();
+            Xil_DCacheInvalidateRange((INTPTR)DST_DDR_ADDR, TRANSFER_SIZE);
+            xil_printf("AXI DMA transfer completed\r\n");
+            return XST_SUCCESS;
+        }
         Timeout--;
     }
 
-    /*
-     * Check CDMA status register.
-     */
-
-    DmaStatus = XAxiCdma_ReadReg(
-                    CdmaInstance.BaseAddr,
-                    XAXICDMA_SR_OFFSET);
-
-    xil_printf("CDMA status register: 0x%08x\r\n",
-               DmaStatus);
-
-    /*
-     * Check DMA error bits.
-     */
-
-    if ((DmaStatus & XAXICDMA_SR_ERR_ALL_MASK) != 0U)
-    {
-        xil_printf("ERROR: CDMA reported transfer error\r\n");
-        return XST_FAILURE;
-    }
-
-    /*
-     * Invalidate destination cache.
-     *
-     * Ensures CPU reads the new DDR data
-     * written by the CDMA.
-     */
-
-    Xil_DCacheInvalidateRange(
-        (INTPTR)DST_DDR_ADDR,
-        TRANSFER_SIZE);
-
-    xil_printf("AXI CDMA transfer completed\r\n");
-
-    return XST_SUCCESS;
+    xil_printf("ERROR: DMA timeout; check FIFO TLAST, clocks, reset and DDR access\r\n");
+    PrintDmaStatus();
+    return XST_FAILURE;
 }
 
 /*-----------------------------------------------------------
  * Verify destination DDR
  *----------------------------------------------------------*/
-
 static int VerifyTransfer(void)
 {
-    volatile u32 *SourcePtr =
-        (volatile u32 *)SRC_DDR_ADDR;
-
-    volatile u32 *DestinationPtr =
-        (volatile u32 *)DST_DDR_ADDR;
-
+    volatile u32 *SourcePtr = (volatile u32 *)(UINTPTR)SRC_DDR_ADDR;
+    volatile u32 *DestinationPtr = (volatile u32 *)(UINTPTR)DST_DDR_ADDR;
     u32 Index;
 
     xil_printf("\r\nVerifying DDR data...\r\n");
-
-    for (Index = 0; Index < WORD_COUNT; Index++)
-    {
-        if (SourcePtr[Index] != DestinationPtr[Index])
-        {
-            xil_printf(
-                "Mismatch at word %d\r\n",
-                Index);
-
-            xil_printf(
-                "Source      : 0x%08x\r\n",
-                SourcePtr[Index]);
-
-            xil_printf(
-                "Destination : 0x%08x\r\n",
-                DestinationPtr[Index]);
-
+    for (Index = 0U; Index < WORD_COUNT; Index++) {
+        if (SourcePtr[Index] != DestinationPtr[Index]) {
+            xil_printf("Mismatch at word %d\r\n", Index);
+            xil_printf("Source      : 0x%08x\r\n", SourcePtr[Index]);
+            xil_printf("Destination : 0x%08x\r\n", DestinationPtr[Index]);
             return XST_FAILURE;
         }
     }
-
-    xil_printf("All %d words verified successfully\r\n",
-               WORD_COUNT);
-
+    xil_printf("All %d words verified successfully\r\n", WORD_COUNT);
     return XST_SUCCESS;
 }
 
 /*-----------------------------------------------------------
  * Print first 8 words
  *----------------------------------------------------------*/
-
 static void PrintBufferSamples(void)
 {
-    volatile u32 *SourcePtr =
-        (volatile u32 *)SRC_DDR_ADDR;
-
-    volatile u32 *DestinationPtr =
-        (volatile u32 *)DST_DDR_ADDR;
-
+    volatile u32 *SourcePtr = (volatile u32 *)(UINTPTR)SRC_DDR_ADDR;
+    volatile u32 *DestinationPtr = (volatile u32 *)(UINTPTR)DST_DDR_ADDR;
     u32 Index;
 
     xil_printf("\r\nSample DDR Data:\r\n");
-
     xil_printf("Index       Source       Destination\r\n");
-
-    for (Index = 0; Index < 8U; Index++)
-    {
-        xil_printf(
-            "%d           0x%08x   0x%08x\r\n",
-            Index,
-            SourcePtr[Index],
-            DestinationPtr[Index]);
+    for (Index = 0U; Index < 8U; Index++) {
+        xil_printf("%d           0x%08x   0x%08x\r\n",
+                   Index, SourcePtr[Index], DestinationPtr[Index]);
     }
 }
 
 /*-----------------------------------------------------------
  * Main function
  *----------------------------------------------------------*/
-
 int main(void)
 {
     int Status;
-
     xil_printf("\r\n");
     xil_printf("====================================\r\n");
-    xil_printf(" ZYNQ AXI CDMA DDR TRANSFER TEST\r\n");
+    xil_printf(" ZYNQ AXI DMA DDR TRANSFER TEST\r\n");
+    xil_printf("   THROUGH AXI4-STREAM DATA FIFO\r\n");
     xil_printf("====================================\r\n");
 
-    /*
-     * Step 1: Initialize CDMA.
-     */
-
-    Status = InitializeCdma();
-
-    if (Status != XST_SUCCESS)
-    {
-        xil_printf("CDMA initialization failed\r\n");
+    Status = InitializeDma();
+    if (Status != XST_SUCCESS) {
+        xil_printf("DMA initialization failed\r\n");
         return XST_FAILURE;
     }
-
-    /*
-     * Step 2: Write source DDR.
-     */
 
     InitializeSourceBuffer();
-
-    /*
-     * Step 3: Clear destination DDR.
-     */
-
     InitializeDestinationBuffer();
 
-    /*
-     * Step 4: Start CDMA transfer.
-     */
-
-    Status = StartCdmaTransfer();
-
-    if (Status != XST_SUCCESS)
-    {
-        xil_printf("CDMA transfer failed\r\n");
+    Status = StartDmaTransfer();
+    if (Status != XST_SUCCESS) {
+        xil_printf("DMA transfer failed\r\n");
         return XST_FAILURE;
     }
 
-    /*
-     * Step 5: Verify copied DDR data.
-     */
-
     Status = VerifyTransfer();
-
-    if (Status != XST_SUCCESS)
-    {
+    if (Status != XST_SUCCESS) {
         xil_printf("\r\nDDR TRANSFER FAILED\r\n");
         return XST_FAILURE;
     }
 
-    /*
-     * Step 6: Print sample data.
-     */
-
     PrintBufferSamples();
-
-    xil_printf("\r\n");
-    xil_printf("====================================\r\n");
+    xil_printf("\r\n====================================\r\n");
     xil_printf(" DDR TRANSFER TEST PASSED\r\n");
     xil_printf("====================================\r\n");
-
     return XST_SUCCESS;
 }
