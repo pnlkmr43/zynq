@@ -1,0 +1,164 @@
+/*
+ * AXI DMA + AXI4-Stream Data FIFO: Stream -> DDR (S2MM only), then read DDR
+ * Target: AMD/Xilinx standalone BSP (Vitis), AXI DMA simple mode.
+ * Hardware: gpio_nibble_capture_axis m_axis -> axis_data_fifo S_AXIS;
+ *           axis_data_fifo M_AXIS -> AXI DMA S_AXIS_S2MM -> S_AXI_HP0 -> DDR.
+ * FIFO must preserve TLAST. The S2MM memory master must access DDR.
+ * Destination is a fixed DDR physical address.
+ * Reserve the region outside the program/heap/stack and other DMA users.
+ * Bare-metal CPU addresses must map identically to this physical address.
+ *
+ * Adjust DMA device ID/base address, transfer size and alignment to hardware.
+ */
+#include <stdint.h>
+#include "xparameters.h"
+#include "xaxidma.h"
+#include "xaxidma_hw.h"
+#include "xil_cache.h"
+#include "xil_printf.h"
+#include "xstatus.h"
+
+#define BUFFER_SIZE        4096U   /* bytes; = num_words * 4 (num_words = 1024) */
+#define BUFFER_ALIGNMENT   64U     /* must satisfy cache line and DMA alignment */
+#define DDR_DST_ADDR       0x10000000UL
+
+#ifndef DDR_DST_ADDR
+#error "Define DDR_DST_ADDR as a reserved DDR physical address"
+#endif
+#define RX_ADDR            ((UINTPTR)(DDR_DST_ADDR))
+#define TIMEOUT_ITERATIONS 10000000U
+#define PRINT_WORDS        16U
+
+/* Legacy BSP uses device ID. Newer SDT-based BSPs use base address. */
+#if defined(SDT)
+# if defined(XPAR_XAXIDMA_0_BASEADDR)
+#  define DMA_LOOKUP_KEY XPAR_XAXIDMA_0_BASEADDR
+# elif defined(XPAR_AXI_DMA_0_BASEADDR)
+#  define DMA_LOOKUP_KEY XPAR_AXI_DMA_0_BASEADDR
+# else
+#  error "Set DMA_LOOKUP_KEY to the AXI DMA base address from xparameters.h"
+# endif
+#else
+# if defined(XPAR_AXIDMA_0_DEVICE_ID)
+#  define DMA_LOOKUP_KEY XPAR_AXIDMA_0_DEVICE_ID
+# elif defined(XPAR_AXI_DMA_0_DEVICE_ID)
+#  define DMA_LOOKUP_KEY XPAR_AXI_DMA_0_DEVICE_ID
+# else
+#  error "Set DMA_LOOKUP_KEY to AXI DMA device ID from xparameters.h"
+# endif
+#endif
+
+static XAxiDma Dma;
+#define RxBuffer ((volatile u32 *)RX_ADDR)
+
+static int check_address(void)
+{
+    if (RX_ADDR % BUFFER_ALIGNMENT) {
+        xil_printf("ERROR: DDR address misaligned\r\n");
+        return XST_FAILURE;
+    }
+    return XST_SUCCESS;
+}
+
+static void print_dma_status(void)
+{
+    u32 rx = XAxiDma_ReadReg(Dma.RegBase, XAXIDMA_RX_OFFSET + XAXIDMA_SR_OFFSET);
+    xil_printf("S2MM DMASR=0x%08x\r\n", rx);
+}
+
+static int dma_init(void)
+{
+    XAxiDma_Config *cfg = XAxiDma_LookupConfig(DMA_LOOKUP_KEY);
+    if (cfg == NULL) {
+        xil_printf("ERROR: DMA configuration not found\r\n");
+        return XST_FAILURE;
+    }
+    if (XAxiDma_CfgInitialize(&Dma, cfg) != XST_SUCCESS) {
+        xil_printf("ERROR: DMA initialization failed\r\n");
+        return XST_FAILURE;
+    }
+    if (XAxiDma_HasSg(&Dma)) {
+        xil_printf("ERROR: This test requires simple mode (SG disabled)\r\n");
+        return XST_FAILURE;
+    }
+    if (!Dma.HasS2Mm) {
+        xil_printf("ERROR: S2MM channel is required\r\n");
+        return XST_FAILURE;
+    }
+    XAxiDma_IntrDisable(&Dma, XAXIDMA_IRQ_ALL_MASK, XAXIDMA_DEVICE_TO_DMA);
+    return XST_SUCCESS;
+}
+
+static int wait_s2mm(void)
+{
+    u32 n;
+    for (n = 0; n < TIMEOUT_ITERATIONS; ++n) {
+        u32 rxsr = XAxiDma_ReadReg(Dma.RegBase,
+                                   XAXIDMA_RX_OFFSET + XAXIDMA_SR_OFFSET);
+        if (rxsr & XAXIDMA_ERR_ALL_MASK) {
+            xil_printf("ERROR: DMA status indicates hardware error\r\n");
+            print_dma_status();
+            return XST_FAILURE;
+        }
+        if (!XAxiDma_Busy(&Dma, XAXIDMA_DEVICE_TO_DMA))
+            return XST_SUCCESS;
+    }
+    xil_printf("ERROR: DMA timeout. Check arm, FIFO clocks, reset, TLAST and DDR routing.\r\n");
+    print_dma_status();
+    return XST_FAILURE;
+}
+
+static int run_capture(u32 len)
+{
+    u32 i, rx_len;
+    int status;
+    if (len == 0 || len > BUFFER_SIZE || (len & 3U)) return XST_FAILURE;
+
+    /* Marker pattern so words not written by DMA are visible */
+    for (i = 0; i < len / 4U; ++i)
+        RxBuffer[i] = 0xDEADBEEFU;
+
+    Xil_DCacheFlushRange(RX_ADDR, len);
+
+    /* Start S2MM before the capture is armed so TREADY is high */
+    status = XAxiDma_SimpleTransfer(&Dma, RX_ADDR, len, XAXIDMA_DEVICE_TO_DMA);
+    if (status != XST_SUCCESS) {
+        xil_printf("ERROR: S2MM start failed (%d)\r\n", status);
+        print_dma_status();
+        return XST_FAILURE;
+    }
+    xil_printf("S2MM armed. Toggle arm pin (0 -> 1 -> 0) to start capture...\r\n");
+
+    if (wait_s2mm() != XST_SUCCESS) return XST_FAILURE;
+
+    /* Read DDR: drop stale cache lines, then read DMA-written data */
+    Xil_DCacheInvalidateRange(RX_ADDR, len);
+
+    rx_len = XAxiDma_ReadReg(Dma.RegBase, XAXIDMA_RX_OFFSET + XAXIDMA_BUFFLEN_OFFSET);
+    xil_printf("Received %u bytes at 0x%08x (requested %u)\r\n",
+               rx_len, (u32)RX_ADDR, len);
+
+    for (i = 0; i < PRINT_WORDS && i < rx_len / 4U; ++i) {
+        u32 w = RxBuffer[i];
+        xil_printf("[%4u] 0x%08x  samples(oldest->newest): %X %X %X %X %X %X %X %X\r\n",
+                   i, w,
+                   (w >> 0) & 0xF,  (w >> 4) & 0xF,  (w >> 8) & 0xF,  (w >> 12) & 0xF,
+                   (w >> 16) & 0xF, (w >> 20) & 0xF, (w >> 24) & 0xF, (w >> 28) & 0xF);
+    }
+    return XST_SUCCESS;
+}
+
+int main(void)
+{
+    xil_printf("\r\nAXI DMA S2MM: AXI4-Stream FIFO -> DDR read\r\n");
+    if (check_address() != XST_SUCCESS) return XST_FAILURE;
+    if (dma_init() != XST_SUCCESS) return XST_FAILURE;
+    xil_printf("RX DDR: 0x%08x\r\n", (u32)RX_ADDR);
+
+    if (run_capture(BUFFER_SIZE) != XST_SUCCESS) {
+        xil_printf("CAPTURE FAILED\r\n");
+        return XST_FAILURE;
+    }
+    xil_printf("CAPTURE DONE\r\n");
+    return XST_SUCCESS;
+}
