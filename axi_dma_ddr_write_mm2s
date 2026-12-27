@@ -1,0 +1,155 @@
+/*
+ * AXI DMA + AXI4-Stream Data FIFO: CPU writes DDR -> DMA MM2S -> Stream (write only)
+ * Target: AMD/Xilinx standalone BSP (Vitis), AXI DMA simple mode.
+ * Hardware: AXI DMA M_AXIS_MM2S -> axis_data_fifo S_AXIS;
+ *           axis_data_fifo M_AXIS -> your stream consumer (must drive TREADY).
+ * The DMA asserts TLAST on the last beat of each transfer.
+ * The MM2S memory master must access DDR (e.g. via S_AXI_HP0).
+ * Source is a fixed DDR physical address.
+ * Reserve the region outside the program/heap/stack and other DMA users.
+ * Bare-metal CPU addresses must map identically to this physical address.
+ *
+ * Adjust DMA device ID/base address, transfer size and alignment to hardware.
+ */
+#include <stdint.h>
+#include "xparameters.h"
+#include "xaxidma.h"
+#include "xaxidma_hw.h"
+#include "xil_cache.h"
+#include "xil_printf.h"
+#include "xstatus.h"
+
+#define BUFFER_SIZE        4096U   /* bytes */
+#define BUFFER_ALIGNMENT   64U     /* must satisfy cache line and DMA alignment */
+#define DDR_SRC_ADDR       0x10000000UL
+
+#ifndef DDR_SRC_ADDR
+#error "Define DDR_SRC_ADDR as a reserved DDR physical address"
+#endif
+#define TX_ADDR            ((UINTPTR)(DDR_SRC_ADDR))
+#define TIMEOUT_ITERATIONS 10000000U
+
+/* Legacy BSP uses device ID. Newer SDT-based BSPs use base address. */
+#if defined(SDT)
+# if defined(XPAR_XAXIDMA_0_BASEADDR)
+#  define DMA_LOOKUP_KEY XPAR_XAXIDMA_0_BASEADDR
+# elif defined(XPAR_AXI_DMA_0_BASEADDR)
+#  define DMA_LOOKUP_KEY XPAR_AXI_DMA_0_BASEADDR
+# else
+#  error "Set DMA_LOOKUP_KEY to the AXI DMA base address from xparameters.h"
+# endif
+#else
+# if defined(XPAR_AXIDMA_0_DEVICE_ID)
+#  define DMA_LOOKUP_KEY XPAR_AXIDMA_0_DEVICE_ID
+# elif defined(XPAR_AXI_DMA_0_DEVICE_ID)
+#  define DMA_LOOKUP_KEY XPAR_AXI_DMA_0_DEVICE_ID
+# else
+#  error "Set DMA_LOOKUP_KEY to AXI DMA device ID from xparameters.h"
+# endif
+#endif
+
+static XAxiDma Dma;
+#define TxBuffer ((volatile uint8_t *)TX_ADDR)
+
+static int check_address(void)
+{
+    if (TX_ADDR % BUFFER_ALIGNMENT) {
+        xil_printf("ERROR: DDR address misaligned\r\n");
+        return XST_FAILURE;
+    }
+    return XST_SUCCESS;
+}
+
+static void print_dma_status(void)
+{
+    u32 tx = XAxiDma_ReadReg(Dma.RegBase, XAXIDMA_TX_OFFSET + XAXIDMA_SR_OFFSET);
+    xil_printf("MM2S DMASR=0x%08x\r\n", tx);
+}
+
+static int dma_init(void)
+{
+    XAxiDma_Config *cfg = XAxiDma_LookupConfig(DMA_LOOKUP_KEY);
+    if (cfg == NULL) {
+        xil_printf("ERROR: DMA configuration not found\r\n");
+        return XST_FAILURE;
+    }
+    if (XAxiDma_CfgInitialize(&Dma, cfg) != XST_SUCCESS) {
+        xil_printf("ERROR: DMA initialization failed\r\n");
+        return XST_FAILURE;
+    }
+    if (XAxiDma_HasSg(&Dma)) {
+        xil_printf("ERROR: This test requires simple mode (SG disabled)\r\n");
+        return XST_FAILURE;
+    }
+    if (!Dma.HasMm2S) {
+        xil_printf("ERROR: MM2S channel is required\r\n");
+        return XST_FAILURE;
+    }
+    XAxiDma_IntrDisable(&Dma, XAXIDMA_IRQ_ALL_MASK, XAXIDMA_DMA_TO_DEVICE);
+    return XST_SUCCESS;
+}
+
+static int wait_mm2s(void)
+{
+    u32 n;
+    for (n = 0; n < TIMEOUT_ITERATIONS; ++n) {
+        u32 txsr = XAxiDma_ReadReg(Dma.RegBase,
+                                   XAXIDMA_TX_OFFSET + XAXIDMA_SR_OFFSET);
+        if (txsr & XAXIDMA_ERR_ALL_MASK) {
+            xil_printf("ERROR: DMA status indicates hardware error\r\n");
+            print_dma_status();
+            return XST_FAILURE;
+        }
+        if (!XAxiDma_Busy(&Dma, XAXIDMA_DMA_TO_DEVICE))
+            return XST_SUCCESS;
+    }
+    xil_printf("ERROR: DMA timeout. Check FIFO clocks, reset, downstream TREADY and DDR routing.\r\n");
+    print_dma_status();
+    return XST_FAILURE;
+}
+
+static int run_transfer(u32 len, u32 seed)
+{
+    u32 i;
+    int status;
+    if (len == 0 || len > BUFFER_SIZE || (len & 3U)) return XST_FAILURE;
+
+    /* CPU writes the source pattern into DDR */
+    for (i = 0; i < len; ++i)
+        TxBuffer[i] = (uint8_t)((i * 13U + seed) ^ (i >> 5));
+
+    /* Push CPU-written data out of cache to DDR so the DMA reads it */
+    Xil_DCacheFlushRange(TX_ADDR, len);
+
+    status = XAxiDma_SimpleTransfer(&Dma, TX_ADDR, len, XAXIDMA_DMA_TO_DEVICE);
+    if (status != XST_SUCCESS) {
+        xil_printf("ERROR: MM2S start failed (%d)\r\n", status);
+        print_dma_status();
+        return XST_FAILURE;
+    }
+
+    if (wait_mm2s() != XST_SUCCESS) return XST_FAILURE;
+
+    xil_printf("PASS: %u bytes sent from DDR 0x%08x into AXI4-Stream FIFO\r\n",
+               len, (u32)TX_ADDR);
+    return XST_SUCCESS;
+}
+
+int main(void)
+{
+    static const u32 lengths[] = {64U, 256U, 1024U, 4096U};
+    u32 i;
+    xil_printf("\r\nAXI DMA MM2S: DDR -> AXI4-Stream Data FIFO (write only)\r\n");
+    if (check_address() != XST_SUCCESS) return XST_FAILURE;
+    if (dma_init() != XST_SUCCESS) return XST_FAILURE;
+    xil_printf("TX DDR: 0x%08x\r\n", (u32)TX_ADDR);
+
+    for (i = 0; i < sizeof(lengths) / sizeof(lengths[0]); ++i) {
+        if (run_transfer(lengths[i], i * 37U + 1U) != XST_SUCCESS) {
+            xil_printf("TEST FAILED at %u bytes\r\n", lengths[i]);
+            return XST_FAILURE;
+        }
+    }
+    xil_printf("ALL MM2S TRANSFERS COMPLETED\r\n");
+    return XST_SUCCESS;
+}
