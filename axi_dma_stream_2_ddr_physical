@@ -29,8 +29,14 @@
 #define DDR_DST_ADDR  0x11000000UL
 
 #define BUFFER_SIZE   4096U
- 
+
  */
+
+#define DDR_SRC_ADDR  0x10000000UL
+#define DDR_DST_ADDR  0x11000000UL
+
+#define BUFFER_SIZE   4096U
+
 #ifndef DDR_SRC_ADDR
 #error "Define DDR_SRC_ADDR as a reserved DDR physical address"
 #endif
