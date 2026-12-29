@@ -1,0 +1,279 @@
+/*
+ * axis_capture_dma_ddr.c
+ *
+ * Bare-metal (Vitis standalone) program for ZedBoard / Zynq-7000.
+ * Repeatedly captures bursts from gpio_nibble_capture_axis (AXI4-Stream master)
+ * into DDR through AXI DMA S2MM, ping-ponging between two DDR buffers, and
+ * never lets the capture module run unless the DMA is already armed.
+ *
+ * WHY THIS AVOIDS "overflow"
+ *   gpio_nibble_capture_axis has no FIFO and ignores back-pressure for more than
+ *   8 clocks. It sets overflow if tready is low when the next word is ready.
+ *   So the software guarantees, for every capture:
+ *     1. the S2MM transfer is armed first (RS=1, address, length written),
+ *     2. the DMA buffer length is >= the whole capture (num_words * 4 bytes),
+ *     3. only then is arm_async raised (rising edge starts the capture),
+ *     4. after the DMA reports completion, bytes received and the module's
+ *        done/overflow flags are checked, and bad captures are discarded.
+ *   Put an axis_data_fifo between the module and the DMA in the block design to
+ *   absorb short HP0 latency. The FIFO alone does not remove the need for step 1.
+ *
+ * LIMITATION (read this)
+ *   The RTL only samples gpio_in while capturing=1. Between two captures there
+ *   is a short dead time (DMA re-arm, a few microseconds) in which gpio_in is
+ *   NOT sampled. This program removes overflow and data loss inside a capture,
+ *   but it cannot make the capture gap-free. Gap-free capture needs RTL changes
+ *   (free-running capture with a FIFO and a stall/drop policy).
+ *
+ * ASSUMED HARDWARE (edit the macros below to match your design)
+ *   - AXI DMA: Direct Register mode (Scatter Gather disabled), S2MM enabled,
+ *     32-bit stream, "Width of Buffer Length Register" large enough for
+ *     BUF_BYTES (up to 26 bits = 64 MiB - 1).
+ *   - GPIO_CTRL  (axi_gpio_0): ch1 output bit0 = arm_async, ch2 output = num_words.
+ *   - GPIO_STAT  (axi_gpio_1): ch1 input  bit0 = done, bit1 = overflow.
+ *   - Set "Default Output Value" of the arm_async GPIO bit to 0 in the IP, so
+ *     arm_async cannot look like a rising edge at power-up.
+ *
+ * NOT built with Vitis on a ZedBoard. Check the xparameters.h names and the
+ * XAxiDma_LookupConfig() line against xaxidma_example_simple_poll.c in your BSP.
+ */
+
+#include <stdio.h>
+#include <string.h>
+#include "xparameters.h"
+#include "xil_types.h"
+#include "xil_cache.h"
+#include "xil_printf.h"
+#include "sleep.h"
+#include "xaxidma.h"
+#include "xgpio.h"
+
+/* ---------------- user configuration ---------------- */
+#ifndef DMA_DEV_ID
+#define DMA_DEV_ID        XPAR_AXIDMA_0_DEVICE_ID
+#endif
+#ifndef GPIO_CTRL_DEV_ID
+#define GPIO_CTRL_DEV_ID  XPAR_AXI_GPIO_0_DEVICE_ID
+#endif
+#ifndef GPIO_STAT_DEV_ID
+#define GPIO_STAT_DEV_ID  XPAR_AXI_GPIO_1_DEVICE_ID
+#endif
+
+#define CH_NUMW   2u     /* ch2 of GPIO_CTRL = num_words */
+#define CH_ARM            1u     /* ch1 of GPIO_CTRL = arm_async (bit0) */
+#define CH_STAT           1u     /* ch1 of GPIO_STAT */
+#define STAT_DONE         0x1u
+#define STAT_OVERFLOW     0x2u
+
+#ifndef WORDS_PER_CAPTURE
+#define WORDS_PER_CAPTURE 262144u        /* 32-bit words per capture (1 MiB) */
+#endif
+#ifndef MAX_CAPTURES
+#define MAX_CAPTURES      0u             /* 0 = run forever */
+#endif
+#ifndef CAPTURE_CLK_HZ
+#define CAPTURE_CLK_HZ    100000000ull   /* clk_fast of gpio_nibble_capture_axis */
+#endif
+
+#define WORD_BYTES        4u
+#define BUF_BYTES         (WORDS_PER_CAPTURE * WORD_BYTES)
+#define BUF_ALIGN         64u            /* cache-line safe on Zynq-7000 (32 B lines) */
+#define NUM_BUFS          2u             /* ping-pong */
+
+/* DDR region for the capture buffers. Keep it clear of your code / stack /
+ * heap (see the linker script) and inside the ZedBoard 512 MB DDR. */
+#ifndef RING_BASE_ADDR
+#define RING_BASE_ADDR    0x10000000u
+#endif
+
+#define DMA_SETTLE_US     20u            /* wait after arming DMA, before arm_async */
+#define ARM_LOW_US        2u             /* arm_async low time between captures */
+#ifndef PRINT_EVERY
+#define PRINT_EVERY       16u
+#endif
+
+/* ---------------- state ---------------- */
+static XAxiDma dma;
+static XGpio   gpio_ctrl, gpio_stat;
+
+static u32 buf_addr(u32 i) { return RING_BASE_ADDR + i * BUF_BYTES; }
+
+typedef struct {
+    u32 good, bad_overflow, bad_length, dma_err, timeouts;
+} stats_t;
+
+/* ---------------- capture module control ---------------- */
+static void cap_stop(void)               /* arm_async = 0 */
+{
+    XGpio_DiscreteWrite(&gpio_ctrl, CH_ARM, 0);
+}
+
+static void cap_start(u32 num_words)     /* arm_async 0 -> 1 starts a capture */
+{
+    XGpio_DiscreteWrite(&gpio_ctrl, CH_NUMW, num_words);
+    XGpio_DiscreteWrite(&gpio_ctrl, CH_ARM, 1);
+}
+
+/* ---------------- DMA helpers ---------------- */
+static int dma_init(void)
+{
+    XAxiDma_Config *cfg = XAxiDma_LookupConfig(DMA_DEV_ID);
+    if (!cfg) { xil_printf("DMA config not found\r\n"); return XST_FAILURE; }
+    if (XAxiDma_CfgInitialize(&dma, cfg) != XST_SUCCESS) {
+        xil_printf("DMA init failed\r\n"); return XST_FAILURE;
+    }
+    if (XAxiDma_HasSg(&dma)) {
+        xil_printf("DMA is in Scatter Gather mode; this program needs Direct Register mode\r\n");
+        return XST_FAILURE;
+    }
+    XAxiDma_IntrDisable(&dma, XAXIDMA_IRQ_ALL_MASK, XAXIDMA_DEVICE_TO_DMA);  /* polling */
+    return XST_SUCCESS;
+}
+
+static void dma_recover(void)
+{
+    int t = 100000;
+    XAxiDma_Reset(&dma);
+    while (t-- > 0 && !XAxiDma_ResetIsDone(&dma)) { usleep(1); }
+    XAxiDma_IntrDisable(&dma, XAXIDMA_IRQ_ALL_MASK, XAXIDMA_DEVICE_TO_DMA);
+}
+
+/* Arm S2MM: after this call tready is high and the DMA waits for data. */
+static int dma_arm(u32 addr, u32 bytes)
+{
+    XAxiDma_IntrAckIrq(&dma, XAXIDMA_IRQ_ALL_MASK, XAXIDMA_DEVICE_TO_DMA);   /* clear stale IOC/err */
+    int st = XAxiDma_SimpleTransfer(&dma, (UINTPTR)addr, bytes, XAXIDMA_DEVICE_TO_DMA);
+    if (st != XST_SUCCESS) {
+        xil_printf("SimpleTransfer failed (%d). If %d: length > DMA max transfer length; "
+                   "raise 'Width of Buffer Length Register' or lower WORDS_PER_CAPTURE\r\n",
+                   st, XST_INVALID_PARAM);
+        return st;
+    }
+    usleep(DMA_SETTLE_US);   /* let the S2MM engine become receive-ready before data can arrive */
+    return XST_SUCCESS;
+}
+
+/* Returns 0 = IOC (done), 1 = DMA error, 2 = timeout. rx_bytes = bytes written. */
+static int dma_wait(u32 timeout_us, u32 *rx_bytes)
+{
+    u32 waited = 0;
+    for (;;) {
+        u32 irq = XAxiDma_IntrGetIrq(&dma, XAXIDMA_DEVICE_TO_DMA);
+        if (irq & XAXIDMA_IRQ_ERROR_MASK) { *rx_bytes = 0; return 1; }
+        if (irq & XAXIDMA_IRQ_IOC_MASK) {
+            /* S2MM_LENGTH is updated with the number of bytes actually written */
+            *rx_bytes = XAxiDma_ReadReg(dma.RegBase + XAXIDMA_RX_OFFSET, XAXIDMA_BUFFLEN_OFFSET);
+            XAxiDma_IntrAckIrq(&dma, irq, XAXIDMA_DEVICE_TO_DMA);
+            return 0;
+        }
+        if (waited >= timeout_us) { *rx_bytes = 0; return 2; }
+        usleep(10);
+        waited += 10;
+    }
+}
+
+/* ---------------- user processing hook ---------------- */
+/* Runs while the NEXT capture is already filling the other buffer, so slow
+ * processing cannot cause overflow. It must only READ the buffer (do not write
+ * into it, or dirty cache lines may later overwrite DMA data). */
+static void process_buffer(const u32 *data, u32 words, u32 capture_no)
+{
+    if ((capture_no % PRINT_EVERY) == 0) {
+        xil_printf("capture %lu: %lu words, first = %08lx %08lx %08lx %08lx\r\n",
+                   (unsigned long)capture_no, (unsigned long)words,
+                   (unsigned long)data[0], (unsigned long)data[1],
+                   (unsigned long)data[2], (unsigned long)data[3]);
+    }
+    /* TODO: copy out, check a known pattern, send over Ethernet / UART, ... */
+}
+
+/* ---------------- main ---------------- */
+int main(void)
+{
+    stats_t s = {0, 0, 0, 0, 0};
+    u32 idx = 0, n = 0;
+
+    if (XGpio_Initialize(&gpio_ctrl, GPIO_CTRL_DEV_ID) != XST_SUCCESS ||
+        XGpio_Initialize(&gpio_stat, GPIO_STAT_DEV_ID) != XST_SUCCESS) {
+        xil_printf("GPIO init failed\r\n"); return XST_FAILURE;
+    }
+    XGpio_SetDataDirection(&gpio_ctrl, CH_ARM, 0x0);           /* outputs */
+    XGpio_SetDataDirection(&gpio_ctrl, CH_NUMW, 0x0);
+    XGpio_SetDataDirection(&gpio_stat, CH_STAT, 0xFFFFFFFFu);  /* inputs  */
+    cap_stop();                                               /* arm_async must be low first */
+
+    if (dma_init() != XST_SUCCESS) return XST_FAILURE;
+
+    /* Make sure no dirty cache lines exist in the capture buffers (needed once). */
+    for (u32 i = 0; i < NUM_BUFS; i++) {
+        memset((void *)(UINTPTR)buf_addr(i), 0, BUF_BYTES);
+        Xil_DCacheFlushRange((UINTPTR)buf_addr(i), BUF_BYTES);
+    }
+
+    /* Timeout = 2 x expected capture time + 100 ms. A capture takes about
+     * (8 * words + 16) clocks of clk_fast. */
+    u64 exp_us = ((8ull * WORDS_PER_CAPTURE + 16ull) * 1000000ull) / CAPTURE_CLK_HZ;
+    u32 timeout_us = (u32)(2ull * exp_us + 100000ull);
+
+    xil_printf("Capture: %lu words (%lu bytes) per burst, 2 buffers at 0x%08lx, timeout %lu us\r\n",
+               (unsigned long)WORDS_PER_CAPTURE, (unsigned long)BUF_BYTES,
+               (unsigned long)RING_BASE_ADDR, (unsigned long)timeout_us);
+
+    /* Start capture 0: DMA first, arm_async second. */
+    if (dma_arm(buf_addr(idx), BUF_BYTES) != XST_SUCCESS) return XST_FAILURE;
+    cap_start(WORDS_PER_CAPTURE);
+
+    while (MAX_CAPTURES == 0 || n < MAX_CAPTURES) {
+        u32 rx_bytes = 0;
+        int w = dma_wait(timeout_us, &rx_bytes);
+        cap_stop();                                  /* arm_async low: allows the next rising edge */
+        u32 status = XGpio_DiscreteRead(&gpio_stat, CH_STAT);   /* read before next start clears them */
+
+        int ok = 0;
+        if (w == 1) {
+            s.dma_err++;
+            xil_printf("capture %lu: DMA error, DMASR = 0x%08lx\r\n", (unsigned long)n,
+                       (unsigned long)XAxiDma_ReadReg(dma.RegBase + XAXIDMA_RX_OFFSET, XAXIDMA_SR_OFFSET));
+        } else if (w == 2) {
+            s.timeouts++;
+            xil_printf("capture %lu: timeout (DMA never saw TLAST). Is arm_async connected? "
+                       "status=0x%lx\r\n", (unsigned long)n, (unsigned long)status);
+        } else if (status & STAT_OVERFLOW) {
+            s.bad_overflow++;
+            xil_printf("capture %lu: module OVERFLOW flag set, data discarded\r\n", (unsigned long)n);
+        } else if (rx_bytes != BUF_BYTES || !(status & STAT_DONE)) {
+            s.bad_length++;
+            xil_printf("capture %lu: got %lu of %lu bytes, done=%lu, data discarded\r\n",
+                       (unsigned long)n, (unsigned long)rx_bytes, (unsigned long)BUF_BYTES,
+                       (unsigned long)(status & STAT_DONE));
+        } else {
+            ok = 1;
+        }
+
+        if (w != 0) dma_recover();                   /* DMA in error / stuck: reset it */
+
+        u32 done_idx = idx;
+        if (ok) { s.good++; idx = (idx + 1u) % NUM_BUFS; }  /* bad capture: reuse the same buffer */
+        n++;
+
+        /* Start the next capture BEFORE processing, so processing time never
+         * delays the re-arm and never causes overflow. */
+        int more = (MAX_CAPTURES == 0 || n < MAX_CAPTURES);
+        if (more) {
+            if (dma_arm(buf_addr(idx), BUF_BYTES) != XST_SUCCESS) break;
+            usleep(ARM_LOW_US);                      /* arm_async low for a few clocks */
+            cap_start(WORDS_PER_CAPTURE);
+        }
+
+        if (ok) {
+            Xil_DCacheInvalidateRange((UINTPTR)buf_addr(done_idx), BUF_BYTES);  /* before CPU reads */
+            process_buffer((const u32 *)(UINTPTR)buf_addr(done_idx), WORDS_PER_CAPTURE, n - 1u);
+        }
+    }
+
+    cap_stop();
+    xil_printf("Done: good=%lu overflow=%lu bad_len=%lu dma_err=%lu timeout=%lu\r\n",
+               (unsigned long)s.good, (unsigned long)s.bad_overflow, (unsigned long)s.bad_length,
+               (unsigned long)s.dma_err, (unsigned long)s.timeouts);
+    return (s.good == n) ? XST_SUCCESS : XST_FAILURE;
+}
