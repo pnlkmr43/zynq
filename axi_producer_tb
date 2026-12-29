@@ -1,0 +1,183 @@
+// -----------------------------------------------------------------------------
+// tb_axis_producer_64b.v
+//
+// Testbench: axis_producer_64b -> small behavioural FIFO -> sink.
+// The FIFO is only 4 words deep and the sink is slow, so you can SEE the
+// FIFO fill up, drive TREADY low, and the producer hold its data.
+//
+// Run (Icarus):   iverilog -o sim tb_axis_producer_64b.v axis_producer_64b.v
+//                 vvp sim
+// Vivado: add both files, set tb_axis_producer_64b as simulation top.
+// -----------------------------------------------------------------------------
+`timescale 1ns/1ps
+
+// Behavioural stand-in for the Vivado "AXI4-Stream Data FIFO" (one clock).
+//   s_axis_tready = not full     (the "request" the producer sees)
+//   m_axis_tvalid = not empty
+module simple_axis_fifo #(
+    parameter DEPTH = 4
+)(
+    input  wire        aclk,
+    input  wire        aresetn,
+    input  wire [31:0] s_axis_tdata,
+    input  wire        s_axis_tvalid,
+    output wire        s_axis_tready,
+    input  wire        s_axis_tlast,
+    output wire [31:0] m_axis_tdata,
+    output wire        m_axis_tvalid,
+    input  wire        m_axis_tready,
+    output wire        m_axis_tlast,
+    output wire [7:0]  level
+);
+    reg [32:0] mem [0:DEPTH-1];                // {tlast, tdata}
+    reg [7:0]  wp, rp, cnt;
+    wire [32:0] rd_word = mem[rp];
+
+    assign s_axis_tready = (cnt != DEPTH);
+    assign m_axis_tvalid = (cnt != 0);
+    assign m_axis_tdata  = rd_word[31:0];
+    assign m_axis_tlast  = rd_word[32];
+    assign level         = cnt;
+
+    wire do_wr = s_axis_tvalid & s_axis_tready;
+    wire do_rd = m_axis_tvalid & m_axis_tready;
+
+    always @(posedge aclk) begin
+        if (!aresetn) begin
+            wp <= 0; rp <= 0; cnt <= 0;
+        end else begin
+            if (do_wr) begin
+                mem[wp] <= {s_axis_tlast, s_axis_tdata};
+                wp <= (wp == DEPTH-1) ? 8'd0 : wp + 8'd1;
+            end
+            if (do_rd)
+                rp <= (rp == DEPTH-1) ? 8'd0 : rp + 8'd1;
+            cnt <= cnt + (do_wr ? 8'd1 : 8'd0) - (do_rd ? 8'd1 : 8'd0);
+        end
+    end
+endmodule
+
+
+module tb_axis_producer_64b;
+
+    reg aclk = 1'b0;
+    reg aresetn = 1'b0;
+    reg start = 1'b0;
+    always #5 aclk = ~aclk;                    // 100 MHz
+
+    // producer <-> FIFO
+    wire [31:0] p_tdata;
+    wire [3:0]  p_tkeep;
+    wire        p_tvalid, p_tready, p_tlast;
+    wire        busy, done;
+
+    // FIFO -> sink
+    wire [31:0] f_tdata;
+    wire        f_tvalid, f_tlast;
+    reg         f_tready;
+    wire [7:0]  level;
+
+    axis_producer_64b #(.WORDS(16), .BASE(32'hA5A50000)) u_prod (
+        .aclk(aclk), .aresetn(aresetn),
+        .start(start), .busy(busy), .done(done),
+        .m_axis_tdata(p_tdata), .m_axis_tkeep(p_tkeep),
+        .m_axis_tvalid(p_tvalid), .m_axis_tready(p_tready),
+        .m_axis_tlast(p_tlast)
+    );
+
+    simple_axis_fifo #(.DEPTH(4)) u_fifo (
+        .aclk(aclk), .aresetn(aresetn),
+        .s_axis_tdata(p_tdata), .s_axis_tvalid(p_tvalid),
+        .s_axis_tready(p_tready), .s_axis_tlast(p_tlast),
+        .m_axis_tdata(f_tdata), .m_axis_tvalid(f_tvalid),
+        .m_axis_tready(f_tready), .m_axis_tlast(f_tlast),
+        .level(level)
+    );
+
+    // Slow sink: accepts one word every 3rd clock, so the FIFO fills.
+    integer cyc;
+    always @(posedge aclk) begin
+        if (!aresetn) begin cyc <= 0; f_tready <= 1'b0; end
+        else begin
+            cyc <= cyc + 1;
+            f_tready <= ((cyc % 3) == 2);
+        end
+    end
+
+    // helper regs for the stability check (declared before use)
+    reg        u_chk_valid = 1'b0;
+    reg [31:0] u_chk_data  = 32'd0;
+    reg        u_chk_last  = 1'b0;
+    always @(posedge aclk) begin
+        u_chk_valid <= p_tvalid && !p_tready;  // was the producer waiting last clock?
+        u_chk_data  <= p_tdata;
+        u_chk_last  <= p_tlast;
+    end
+
+    // Checker
+    integer rx_count = 0;
+    integer errors   = 0;
+    integer stall_clks = 0;
+    reg     saw_done = 1'b0;
+
+    always @(posedge aclk) if (aresetn) begin
+        if (p_tvalid && !p_tready) stall_clks <= stall_clks + 1;
+        if (done) saw_done <= 1'b1;
+
+        if (f_tvalid && f_tready) begin
+            $display("t=%0d ns  rx[%0d] = %08h  tlast=%b  fifo_level=%0d",
+                     $time, rx_count, f_tdata, f_tlast, level);
+            if (f_tdata !== (32'hA5A50000 + (rx_count % 16))) begin
+                errors = errors + 1;
+                $display("  ERROR: expected %08h", 32'hA5A50000 + (rx_count % 16));
+            end
+            if (f_tlast !== ((rx_count % 16) == 15)) begin
+                errors = errors + 1;
+                $display("  ERROR: tlast wrong on word %0d", rx_count % 16);
+            end
+            rx_count = rx_count + 1;
+        end
+
+        // AXI-Stream stability rule: once TVALID is up and not accepted,
+        // TDATA / TLAST must not change.
+        if (u_chk_valid && (!p_tvalid || p_tdata !== u_chk_data || p_tlast !== u_chk_last)) begin
+            errors = errors + 1;
+            $display("  ERROR: producer dropped TVALID or changed data while waiting for TREADY");
+        end
+    end
+
+    // Stimulus
+    initial begin
+        $display("---- axis_producer_64b -> 4-deep FIFO -> slow sink ----");
+        repeat (4) @(posedge aclk);
+        aresetn = 1'b1;
+        repeat (2) @(posedge aclk);
+
+        @(posedge aclk); start <= 1'b1;        // one packet
+        @(posedge aclk); start <= 1'b0;
+
+        wait (rx_count == 16);
+        repeat (4) @(posedge aclk);
+
+        // A second packet, to show the module re-arms cleanly.
+        @(posedge aclk); start <= 1'b1;
+        @(posedge aclk); start <= 1'b0;
+        wait (rx_count == 32);
+        repeat (4) @(posedge aclk);
+
+        $display("producer stalled %0d clocks waiting for TREADY (FIFO full)", stall_clks);
+        if (errors == 0 && saw_done)
+            $display("PASS: 2 packets x 16 words (64 bytes each), TLAST correct, no data change while waiting");
+        else
+            $display("FAIL: errors=%0d done_seen=%0b", errors, saw_done);
+        $finish;
+    end
+
+    // Safety timeout
+    initial begin
+        #20000;
+        $display("FAIL: timeout, rx_count=%0d", rx_count);
+        $finish;
+    end
+
+endmodule
