@@ -1,0 +1,310 @@
+/******************************************************************************
+ * ZedBoard (Zynq-7000) - PURE BARE-METAL I2S audio test, NO Xilinx drivers.
+ *
+ * Only plain volatile register reads/writes are used. No XIic / XI2s_Tx /
+ * XAxiDma / XAudioFormatter / xil_io / xil_cache / xil_printf, and no libm.
+ *
+ * Hardware (Vivado block design):
+ *   DDR --HP0--> audio_formatter_0 (MM2S) --AXIS--> i2s_transmitter_0 --> ADAU1761 --> HP jack
+ *   axi_iic_0 --> ADAU1761 control (7-bit I2C addr 0x3B, 16-bit register addresses)
+ *   clk_wiz_0 : 12.288 MHz MCLK (256*Fs).  I2S Tx = I2S master, 32-bit LRCLK (64 SCLK/frame)
+ *
+ * Output : LEFT = 1 kHz tone, RIGHT = 1.5 kHz tone, 48 kHz, 16-bit PCM in DDR.
+ *
+ * >>> EDIT the three *_BASE addresses to match Vivado "Address Editor". <<<
+ *****************************************************************************/
+#include <stdint.h>
+
+typedef uint8_t  u8;
+typedef uint16_t u16;
+typedef uint32_t u32;
+typedef int16_t  s16;
+
+/* ------------------------------ base addresses -------------------------------- */
+#define AF_BASE        0x43C00000u    /* audio_formatter_0 s_axi_lite */
+#define I2STX_BASE     0x43C10000u    /* i2s_transmitter_0 s_axi_ctrl */
+#define IIC_BASE       0x41600000u    /* axi_iic_0                    */
+
+/* ------------------------------ fixed PS addresses ---------------------------- */
+#define UART1_BASE     0xE0001000u    /* ZedBoard console UART (PS UART1)        */
+#define GTMR_BASE      0xF8F00200u    /* Cortex-A9 global timer (runs at CPU/2)  */
+#define L2C_BASE       0xF8F02000u    /* PL310 L2 cache controller               */
+#define GTMR_HZ        333333333u     /* ZedBoard: 666.67 MHz CPU / 2            */
+
+#define UART_INIT      0              /* 1 = program 115200 baud (50 MHz UART clk) yourself */
+
+/* ------------------------------ codec / audio params -------------------------- */
+#define ADAU1761_ADDR  0x3Bu          /* ADR1 = ADR0 = 1 */
+#define FS_HZ          48000u
+#define MCLK_HZ        12288000u
+
+/* ------------------------------ register access ------------------------------- */
+#ifdef HOST_TEST                       /* mock hooks, used only for the PC self-test */
+  extern u32  mock_rd(u32 addr);
+  extern void mock_wr(u32 addr, u32 val);
+  #define RD32(a)      mock_rd((u32)(a))
+  #define WR32(a, v)   mock_wr((u32)(a), (u32)(v))
+#else
+  #define RD32(a)      (*(volatile u32 *)(uintptr_t)(a))
+  #define WR32(a, v)   (*(volatile u32 *)(uintptr_t)(a) = (u32)(v))
+#endif
+
+/* ------------------------------ timer / delay --------------------------------- */
+static void timer_start(void) { WR32(GTMR_BASE + 0x08, RD32(GTMR_BASE + 0x08) | 1u); }
+
+static void delay_us(u32 us)
+{
+#ifdef HOST_TEST
+    (void)us;
+#else
+    u32 start = RD32(GTMR_BASE + 0x00);                    /* low 32 bits are enough for < 12 s */
+    u32 ticks = (u32)(((uint64_t)GTMR_HZ * us) / 1000000u);
+    while ((RD32(GTMR_BASE + 0x00) - start) < ticks) { }
+#endif
+}
+static void delay_ms(u32 ms) { while (ms--) delay_us(1000); }
+
+/* ------------------------------ UART (status prints) -------------------------- */
+static void uart_putc(char c)
+{
+#ifndef HOST_TEST
+    while (RD32(UART1_BASE + 0x2C) & 0x10u) { }            /* wait while TX FIFO full */
+    WR32(UART1_BASE + 0x30, (u32)c);
+#else
+    (void)c;
+#endif
+}
+static void puts_(const char *s) { while (*s) { if (*s == '\n') uart_putc('\r'); uart_putc(*s++); } }
+static void puthex(u32 v)
+{
+    puts_("0x");
+    for (int i = 28; i >= 0; i -= 4) uart_putc("0123456789ABCDEF"[(v >> i) & 0xF]);
+}
+static void uart_init(void)
+{
+#if UART_INIT
+    WR32(UART1_BASE + 0x00, 0x03);        /* CR: reset TX + RX                    */
+    WR32(UART1_BASE + 0x18, 62);          /* BAUDGEN CD   } 50e6/(62*(6+1))       */
+    WR32(UART1_BASE + 0x34, 6);           /* BAUDDIV BDIV } = 115207 baud         */
+    WR32(UART1_BASE + 0x04, 0x20);        /* MR: 8N1, normal mode                 */
+    WR32(UART1_BASE + 0x00, 0x14);        /* CR: TX enable + RX enable            */
+#endif
+}
+
+/* ------------------------------ cache maintenance ----------------------------- */
+/* DMA reads DDR through HP0 (bypasses L1 and L2), so clean both after filling.   */
+static void dcache_clean(const void *p, u32 len)
+{
+#ifndef HOST_TEST
+    uintptr_t a, s = (uintptr_t)p & ~31u, e = (uintptr_t)p + len;
+    for (a = s; a < e; a += 32)                            /* L1: clean by MVA to PoC (DCCMVAC) */
+        __asm__ volatile("mcr p15, 0, %0, c7, c10, 1" :: "r"(a) : "memory");
+    __asm__ volatile("dsb" ::: "memory");
+    for (a = s; a < e; a += 32)                            /* L2 (PL310): clean line by PA      */
+        WR32(L2C_BASE + 0x7B0, a);                         /* standalone BSP: VA == PA          */
+    WR32(L2C_BASE + 0x730, 0);                             /* cache sync                        */
+    while (RD32(L2C_BASE + 0x730) & 1u) { }
+    __asm__ volatile("dsb" ::: "memory");
+#else
+    (void)p; (void)len;
+#endif
+}
+
+/* ------------------------------ AXI IIC (PG090) ------------------------------- */
+#define IIC_ISR        (IIC_BASE + 0x020)
+#define IIC_SOFTR      (IIC_BASE + 0x040)
+#define IIC_CR         (IIC_BASE + 0x100)
+#define IIC_SR         (IIC_BASE + 0x104)
+#define IIC_TX_FIFO    (IIC_BASE + 0x108)
+#define IIC_CR_EN      (1u << 0)
+#define IIC_CR_TXRST   (1u << 1)
+#define IIC_SR_BB      (1u << 2)       /* bus busy       */
+#define IIC_SR_TXEMPTY (1u << 7)       /* TX FIFO empty  */
+#define IIC_ISR_ARBLOST (1u << 0)
+#define IIC_ISR_TXERR  (1u << 1)       /* master: NACK / TX error */
+#define IIC_START      (1u << 8)       /* TX FIFO word: generate START */
+#define IIC_STOP       (1u << 9)       /* TX FIFO word: generate STOP  */
+
+static int iic_wait(u32 mask, u32 want)    /* wait until (SR & mask) == want, ~50 ms timeout */
+{
+    for (u32 t = 0; t < 50000; t++) {
+        if ((RD32(IIC_SR) & mask) == want) return 0;
+        delay_us(1);
+    }
+    return -1;
+}
+
+static void iic_init(void)
+{
+    WR32(IIC_SOFTR, 0xA);                  /* soft reset                       */
+    delay_us(100);
+    WR32(IIC_CR, IIC_CR_TXRST);            /* flush TX FIFO                    */
+    WR32(IIC_CR, IIC_CR_EN);               /* enable core (default 100 kHz SCL at 100 MHz AXI clk) */
+}
+
+/* ADAU1761 write: START, addr+W, reg[15:8], reg[7:0], data+STOP.  Returns 0 on success. */
+static int codec_write(u16 reg, u8 val)
+{
+    int rc = 0;
+    WR32(IIC_ISR, RD32(IIC_ISR));                          /* clear latched flags (write-1-to-clear) */
+    if (iic_wait(IIC_SR_BB, 0)) return -1;                 /* bus must be idle */
+
+    WR32(IIC_TX_FIFO, IIC_START | (ADAU1761_ADDR << 1));   /* address + W (R/W bit = 0) */
+    WR32(IIC_TX_FIFO, (reg >> 8) & 0xFF);
+    WR32(IIC_TX_FIFO, reg & 0xFF);
+    WR32(IIC_TX_FIFO, IIC_STOP | val);
+
+    if (iic_wait(IIC_SR_TXEMPTY, IIC_SR_TXEMPTY)) rc = -2; /* FIFO drained?   */
+    if (!rc && iic_wait(IIC_SR_BB, 0))            rc = -3; /* STOP completed? */
+    if (RD32(IIC_ISR) & (IIC_ISR_TXERR | IIC_ISR_ARBLOST)) rc = -4;   /* NACK */
+
+    if (rc) {                                              /* recover */
+        WR32(IIC_CR, IIC_CR_TXRST);
+        WR32(IIC_CR, IIC_CR_EN);
+    }
+    return rc;
+}
+
+static int codec_init(void)
+{
+    static const struct { u16 reg; u8 val; const char *name; } seq[] = {
+        { 0x4000, 0x00, "R0  clock ctl: core off"                     },
+        { 0x4000, 0x01, "R0  core on, clk = MCLK direct, 256*fs"      },
+        { 0x4015, 0x00, "R15 serial port: SLAVE, I2S"                 },
+        { 0x4017, 0x00, "R17 converter: fs = 48 kHz"                  },
+        { 0x40F2, 0x01, "R58 serial input -> DAC (bypass DSP)"        },
+        { 0x40F9, 0x7F, "R65 clock enable 0: all blocks"              },
+        { 0x40FA, 0x03, "R66 clock enable 1: serial port in/out"      },
+        { 0x4029, 0x03, "R35 playback power: L + R on"                },
+        { 0x402A, 0x03, "R36 DAC control: both DACs on"               },
+        { 0x402B, 0x00, "R37 left  DAC volume 0 dB"                   },
+        { 0x402C, 0x00, "R38 right DAC volume 0 dB"                   },
+        { 0x401C, 0x21, "R22 mixer3 (L): enable + left DAC"           },
+        { 0x401E, 0x41, "R24 mixer4 (R): enable + right DAC"          },
+        { 0x4020, 0x03, "R26 mixer5 (L out)"                          },
+        { 0x4021, 0x09, "R27 mixer6 (R out)"                          },
+        { 0x4023, 0xE7, "R29 HP left : 0 dB, unmute, enable"          },
+        { 0x4024, 0xE7, "R30 HP right: 0 dB, unmute, enable"          },
+    };
+    for (unsigned i = 0; i < sizeof(seq) / sizeof(seq[0]); i++) {
+        int rc = codec_write(seq[i].reg, seq[i].val);
+        if (rc) {
+            puts_("ADAU1761 write FAILED (rc="); puthex((u32)rc); puts_("): ");
+            puts_(seq[i].name);
+            puts_("\n  -> no ACK: check MCLK running, ADR0/ADR1 = 1, SCL/SDA pins, IIC base address\n");
+            return -1;
+        }
+        delay_ms(2);
+    }
+    return 0;
+}
+
+/* ------------------------------ I2S Transmitter (PG308) ----------------------- */
+#define I2S_CORE_CFG   (I2STX_BASE + 0x04)     /* bit0 = master                          */
+#define I2S_CORE_CTRL  (I2STX_BASE + 0x08)     /* bit0 = enable                          */
+#define I2S_IRQ_STS    (I2STX_BASE + 0x14)
+#define I2S_TIMING     (I2STX_BASE + 0x20)     /* [7:0] SCLK divider: MCLK/SCLK = 2*div  */
+
+static void i2s_start(void)
+{
+    u32 sclk = 64u * FS_HZ;                              /* 32-bit slots, 2 channels = 3.072 MHz */
+    u32 div  = MCLK_HZ / (2u * sclk);                    /* = 2 */
+    WR32(I2S_CORE_CTRL, 0);                              /* disable while configuring */
+    WR32(I2S_TIMING, div & 0xFFu);                       /* program divider first ...  */
+    WR32(I2S_CORE_CTRL, 1);                              /* ... then enable            */
+}
+
+/* ------------------------------ Audio Formatter (PG330) ----------------------- */
+/* Register map as used by the Linux xlnx_formatter_pcm driver. MM2S block at +0x100. */
+#define AF_CORE_CFG    (AF_BASE + 0x04)
+#define AF_MM2S(off)   (AF_BASE + 0x100u + (off))
+#define AF_CTRL        0x10u
+#define AF_STS         0x14u
+#define AF_PERIOD_CFG  0x1Cu
+#define AF_ADDR_LSB    0x20u
+#define AF_ADDR_MSB    0x24u
+#define AF_XFER_CNT    0x28u
+#define AF_CFG_MM2S    (1u << 15)
+#define AF_CTRL_EN     (1u << 0)
+#define AF_CTRL_RST    (1u << 1)
+#define AF_WID_SHIFT   16                      /* 0:8b 1:16b 2:20b 3:24b 4:32b */
+#define AF_CH_SHIFT    19
+
+/* ------------------------------ audio buffer ---------------------------------- */
+/* One 500 Hz cycle = 96 samples @48 kHz.  Left steps by 2 -> 1 kHz, right by 3 -> 1.5 kHz. */
+static const s16 sine96[96] = {
+    0, 1046, 2088, 3121, 4141, 5143, 6123, 7077, 8000, 8889, 9740, 10550,
+    11314, 12029, 12694, 13304, 13856, 14350, 14782, 15151, 15455, 15693, 15863, 15966,
+    16000, 15966, 15863, 15693, 15455, 15151, 14782, 14350, 13856, 13304, 12694, 12029,
+    11314, 10550, 9740, 8889, 8000, 7077, 6123, 5143, 4141, 3121, 2088, 1046,
+    0, -1046, -2088, -3121, -4141, -5143, -6123, -7077, -8000, -8889, -9740, -10550,
+    -11314, -12029, -12694, -13304, -13856, -14350, -14782, -15151, -15455, -15693, -15863, -15966,
+    -16000, -15966, -15863, -15693, -15455, -15151, -14782, -14350, -13856, -13304, -12694, -12029,
+    -11314, -10550, -9740, -8889, -8000, -7077, -6123, -5143, -4141, -3121, -2088, -1046,
+};
+
+#define N_FRAMES       3840u                    /* 40 x 96 frames = 80 ms, wraps click-free */
+#define BUF_BYTES      (N_FRAMES * 2u * 2u)     /* 15360 bytes                               */
+#define N_PERIODS      4u
+#define PERIOD_BYTES   (BUF_BYTES / N_PERIODS)  /* 3840 = 60 x 64                            */
+
+static s16 audio_buf[N_FRAMES * 2] __attribute__((aligned(64)));   /* L,R,L,R... */
+
+static void make_tones(void)
+{
+    for (u32 n = 0; n < N_FRAMES; n++) {
+        audio_buf[2 * n]     = sine96[(2 * n) % 96];   /* left  = 1.0 kHz */
+        audio_buf[2 * n + 1] = sine96[(3 * n) % 96];   /* right = 1.5 kHz */
+    }
+    dcache_clean(audio_buf, BUF_BYTES);
+}
+
+static int formatter_start(void)
+{
+    if (!(RD32(AF_CORE_CFG) & AF_CFG_MM2S)) {
+        puts_("Audio Formatter has no MM2S channel - enable 'Audio Read Interface' in the IP\n");
+        return -1;
+    }
+    WR32(AF_MM2S(AF_CTRL), AF_CTRL_RST);                 /* soft reset, then release   */
+    delay_ms(1);
+    WR32(AF_MM2S(AF_CTRL), 0);
+
+    WR32(AF_MM2S(AF_ADDR_LSB), (u32)(uintptr_t)audio_buf);
+    WR32(AF_MM2S(AF_ADDR_MSB), 0);
+    WR32(AF_MM2S(AF_CTRL), (1u << AF_WID_SHIFT) | (2u << AF_CH_SHIFT));      /* 16-bit, 2 ch */
+    WR32(AF_MM2S(AF_PERIOD_CFG), (N_PERIODS << 16) | PERIOD_BYTES);          /* circular ring */
+    WR32(AF_MM2S(AF_CTRL), RD32(AF_MM2S(AF_CTRL)) | AF_CTRL_EN);             /* go           */
+    return 0;
+}
+
+/* ------------------------------ main ------------------------------------------ */
+int main(void)
+{
+    timer_start();
+    uart_init();
+    puts_("\nZedBoard bare-metal I2S test (no Xilinx drivers)\n");
+
+    puts_("I2S Tx core cfg = "); puthex(RD32(I2S_CORE_CFG)); puts_("  (bit0 must be 1 = master)\n");
+
+    make_tones();
+    i2s_start();                    /* clocks (SCLK/LRCLK) running before codec is configured */
+    delay_ms(10);
+
+    iic_init();
+    if (codec_init()) { puts_("Codec init failed\n"); return -1; }
+    puts_("Codec configured.\n");
+
+    if (formatter_start()) return -1;
+
+    /* self-check: the formatter's transfer counter must be moving */
+    u32 c0 = RD32(AF_MM2S(AF_XFER_CNT));
+    delay_ms(20);
+    u32 c1 = RD32(AF_MM2S(AF_XFER_CNT));
+    puts_("AF status = ");   puthex(RD32(AF_MM2S(AF_STS)));
+    puts_("  xfer count "); puthex(c0); puts_(" -> "); puthex(c1);
+    puts_((c0 != c1) ? "  [DMA RUNNING]\n" : "  [DMA NOT MOVING - check HP0 / address / clocks]\n");
+    puts_("I2S Tx irq status = "); puthex(RD32(I2S_IRQ_STS)); puts_("\n");
+    puts_("Playing: connect headphones to the HEADPHONE jack.\n");
+
+    for (;;) { }                    /* the formatter loops the ring buffer by itself */
+}
