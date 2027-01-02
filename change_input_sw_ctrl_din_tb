@@ -1,0 +1,75 @@
+`timescale 1ns / 1ps
+module tb_axis_mm2s_chg;
+    reg clk = 0, rstn = 0, sw = 0, tready = 1;
+    reg [3:0] din = 4'h0;
+    wire [31:0] tdata; wire [3:0] tkeep; wire tlast, tvalid, overflow;
+
+    axis_mm2s_chg #(.FIFO_AW(4)) dut (            // small FIFO (16) to test overflow
+        .clk(clk), .rstn(rstn), .sw(sw), .din(din),
+        .m_axis_mm2s_tdata(tdata), .m_axis_mm2s_tkeep(tkeep),
+        .m_axis_mm2s_tlast(tlast), .m_axis_mm2s_tready(tready),
+        .m_axis_mm2s_tvalid(tvalid), .overflow(overflow));
+
+    always #5 clk = ~clk;                         // 100 MHz
+
+    // ---- scoreboard ---------------------------------------------------------
+    reg [3:0] exp_d [0:63]; reg exp_l [0:63];
+    integer n_exp = 0, n_got = 0, errs = 0;
+    task expect_beat(input [3:0] d, input l); begin
+        exp_d[n_exp] = d; exp_l[n_exp] = l; n_exp = n_exp + 1; end endtask
+
+    reg [35:0] hold; reg hold_v = 0;
+    always @(posedge clk) if (rstn) begin
+        if (hold_v && ({tdata,tlast}^hold[32:0]) !== 0) begin
+            $display("ERR: signals changed while stalled @%0t", $time); errs = errs + 1; end
+        hold_v <= tvalid && !tready; hold <= {3'b0,tdata,tlast};
+        if (tvalid && tready) begin
+            if (tkeep !== 4'hF || tdata[31:4] !== 0) errs = errs + 1;
+            if (n_got < n_exp && (tdata[3:0] !== exp_d[n_got] || tlast !== exp_l[n_got])) begin
+                $display("ERR beat %0d: got d=%h last=%b exp d=%h last=%b", n_got, tdata[3:0], tlast, exp_d[n_got], exp_l[n_got]);
+                errs = errs + 1; end
+            $display("%0t beat %0d  din=%h last=%b", $time, n_got, tdata[3:0], tlast);
+            n_got = n_got + 1;
+        end
+    end
+
+    task setdin(input [3:0] v); begin @(negedge clk); din = v; end endtask
+    task wait_clk(input integer n); begin repeat (n) @(negedge clk); end endtask
+
+    integer k;
+    initial begin
+        wait_clk(5); rstn = 1; wait_clk(5);
+
+        // --- Test 1: switch OFF -> changes must be ignored --------------------
+        setdin(4'h9); wait_clk(10); setdin(4'h6); wait_clk(10);
+
+        // --- Test 2: switch ON, slow changes, repeated values ignored ---------
+        sw = 1; wait_clk(6);                       expect_beat(4'h6, 0);  // baseline
+        setdin(4'h3); wait_clk(10);                expect_beat(4'h3, 0);
+        setdin(4'h3); wait_clk(10);                // same value -> NO beat
+        setdin(4'h5); wait_clk(10);                expect_beat(4'h5, 0);
+        setdin(4'hA); wait_clk(10);                expect_beat(4'hA, 0);
+        // --- Test 3: change every clock cycle (worst case) -------------------
+        setdin(4'h1); setdin(4'h2); setdin(4'h3); setdin(4'h4); wait_clk(10);
+                                                   expect_beat(4'h1,0); expect_beat(4'h2,0);
+                                                   expect_beat(4'h3,0); expect_beat(4'h4,0);
+        // --- Test 4: switch OFF -> final beat with TLAST ----------------------
+        sw = 0; wait_clk(10);                      expect_beat(4'h4, 1);
+        // further changes ignored
+        setdin(4'hE); wait_clk(10);
+
+        // --- Test 5: back-pressure (tready = 0), FIFO overflow protection -----
+        tready = 0; sw = 1; wait_clk(6);
+        for (k = 0; k < 30; k = k + 1) begin setdin(k[3:0] + 4'd1); end   // 30 changes > 15 slots
+        sw = 0; wait_clk(10);
+        if (!overflow) begin $display("ERR: overflow flag not set"); errs = errs + 1; end
+        // capacity = output reg (1) + FIFO data slots (15) = 16 beats: baseline(E) + 15 changes,
+        // then TLAST (final din = 4'hE) goes into the reserved slot
+        expect_beat(4'hE,0);
+        for (k = 0; k < 15; k = k + 1) expect_beat(k[3:0] + 4'd1, 0);
+        expect_beat(4'hE, 1);
+        tready = 1; wait_clk(40);
+        $display("beats got=%0d expected=%0d errors=%0d", n_got, n_exp, errs);
+        $finish;
+    end
+endmodule
