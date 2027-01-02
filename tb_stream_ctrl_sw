@@ -1,0 +1,43 @@
+`timescale 1ns / 1ps
+module tb_axis_mm2s_1s;
+    reg clk = 0, rstn = 0, sw = 0, tready = 1;
+    wire [31:0] tdata; wire [3:0] tkeep; wire tlast, tvalid;
+    // TICK_CYCLES = 100 -> "1 s" becomes 1 us in simulation
+    axis_mm2s_1s #(.TICK_CYCLES(100)) dut (
+        .clk(clk), .rstn(rstn), .sw(sw),
+        .m_axis_mm2s_tdata(tdata), .m_axis_mm2s_tkeep(tkeep),
+        .m_axis_mm2s_tlast(tlast), .m_axis_mm2s_tready(tready),
+        .m_axis_mm2s_tvalid(tvalid));
+    always #5 clk = ~clk;                       // 100 MHz
+
+    integer beats = 0, lasts = 0, errs = 0;
+    reg [31:0] exp_data = 32'hA5A50000;
+    reg [31:0] hold_d; reg hold_l, hold_v = 0;
+    always @(posedge clk) if (rstn) begin
+        // AXI stability rule
+        if (hold_v && (tdata !== hold_d || tlast !== hold_l || !tvalid)) begin
+            $display("ERR stability @%0t", $time); errs = errs + 1; end
+        hold_v <= tvalid && !tready; hold_d <= tdata; hold_l <= tlast;
+        if (tvalid && tready) begin
+            beats = beats + 1;
+            if (tdata !== exp_data) begin $display("ERR data %h exp %h", tdata, exp_data); errs = errs + 1; end
+            if (tkeep !== 4'hF) errs = errs + 1;
+            exp_data = exp_data + 1;
+            $display("%0t beat %0d data=%h keep=%h last=%b", $time, beats, tdata, tkeep, tlast);
+            if (tlast) lasts = lasts + 1;
+        end
+    end
+
+    initial begin
+        #50 rstn = 1;
+        #100 sw = 1;                    // ON  -> beats every 1 us
+        #3500 sw = 0;                   // OFF -> final beat with TLAST
+        #2000 tready = 0;               // test back-pressure
+        sw = 1;  #2500 sw = 0;          // ON, slave stalled, then OFF
+        #1500 tready = 1;               // release
+        #1000 sw = 1; #300 sw = 0;      // short glitch: one beat + TLAST
+        #2000;
+        $display("beats=%0d tlast_count=%0d errors=%0d", beats, lasts, errs);
+        $finish;
+    end
+endmodule
