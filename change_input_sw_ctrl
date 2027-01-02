@@ -1,0 +1,131 @@
+`timescale 1ns / 1ps
+//------------------------------------------------------------------------------
+// axis_mm2s_chg : 4-bit "capture on change" -> AXI4-Stream master
+//
+//  * din[3:0] is sampled on every rising edge of clk (100 MHz).
+//  * While `sw` = 1, a new stream beat is created ONLY when the sampled
+//    din value differs from the previous sample (no 1-second timer any more).
+//  * On the rising edge of `sw` the present din value is sent as a baseline
+//    beat (set CAPTURE_FIRST = 0 to disable).
+//  * On the falling edge of `sw` one final beat (current din value) is sent
+//    with m_axis_mm2s_tlast = 1, closing the packet.
+//  * A small FIFO decouples capture (1 sample / clk) from the stream slave,
+//    which may stall with tready = 0. If the FIFO fills, new changes are
+//    dropped and the sticky `overflow` flag is set (one slot is always
+//    reserved so the TLAST beat can never be lost).
+//  * tdata = {28'd0, din[3:0]},  tkeep = 4'hF.
+//------------------------------------------------------------------------------
+module axis_mm2s_chg #(
+    parameter integer FIFO_AW       = 9,    // FIFO depth = 2**FIFO_AW entries
+    parameter integer SYNC_INPUT    = 1,    // 1: 2-FF synchronizer on din (async source)
+                                            // 0: din is already synchronous to clk
+    parameter integer CAPTURE_FIRST = 1     // 1: send baseline beat when sw turns on
+)(
+    input  wire        clk,                 // 100 MHz
+    input  wire        rstn,                // active-low synchronous reset
+    input  wire        sw,                  // slide switch (async input)
+    input  wire [3:0]  din,                 // 4-bit signal to capture
+
+    // AXI4-Stream master
+    output wire [31:0] m_axis_mm2s_tdata,
+    output wire [3:0]  m_axis_mm2s_tkeep,
+    output wire        m_axis_mm2s_tlast,
+    input  wire        m_axis_mm2s_tready,
+    output wire        m_axis_mm2s_tvalid,
+
+    output reg         overflow             // sticky: a change was lost (cleared on sw rise)
+);
+
+    localparam integer DEPTH = 1 << FIFO_AW;
+
+    //--------------------------------------------------------------------------
+    // Input synchronizers
+    //--------------------------------------------------------------------------
+    reg sw_m, sw_s, sw_d;
+    always @(posedge clk) begin
+        if (!rstn) begin sw_m <= 1'b0; sw_s <= 1'b0; sw_d <= 1'b0; end
+        else       begin sw_m <= sw;   sw_s <= sw_m; sw_d <= sw_s; end
+    end
+    wire sw_rise = sw_s & ~sw_d;
+    wire sw_fall = ~sw_s & sw_d;
+
+    reg [3:0] din_m, din_s, din_q;          // din_q = previous sample
+    always @(posedge clk) begin
+        if (!rstn) begin din_m <= 4'd0; din_s <= 4'd0; din_q <= 4'd0; end
+        else begin
+            if (SYNC_INPUT != 0) begin din_m <= din; din_s <= din_m; end
+            else                 begin din_m <= din; din_s <= din;   end
+            din_q <= din_s;
+        end
+    end
+    wire changed = (din_s != din_q);
+
+    //--------------------------------------------------------------------------
+    // Push decision  (priority: TLAST beat > baseline beat > change beat)
+    //--------------------------------------------------------------------------
+    localparam integer AW_CNT = FIFO_AW + 1;
+    reg [AW_CNT-1:0] count;                 // number of entries in the FIFO
+
+    wire        want_last = sw_fall;
+    wire        want_base = (CAPTURE_FIRST != 0) && sw_rise;
+    wire        want_chg  = sw_s && changed && !sw_rise && !sw_fall;
+    wire        want_push = want_last | want_base | want_chg;
+
+    wire        room_last = (count <  DEPTH[AW_CNT-1:0]);       // TLAST may use the reserved slot
+    wire        room_data = (count <  DEPTH[AW_CNT-1:0] - 1'b1);
+    wire        push      = want_last ? room_last : (want_push & room_data);
+    wire [4:0]  push_word = {want_last, din_s};     // {tlast, data}
+
+    //--------------------------------------------------------------------------
+    // FIFO (distributed RAM, asynchronous read) + output register
+    //--------------------------------------------------------------------------
+    reg [4:0]         fifo [0:DEPTH-1];
+    reg [FIFO_AW-1:0] wr_ptr, rd_ptr;
+
+    reg [3:0] o_data;
+    reg       o_last;
+    reg       o_valid;
+
+    wire      empty = (count == 0);
+    wire      pop   = !empty && (!o_valid || m_axis_mm2s_tready);
+
+    always @(posedge clk) begin
+        if (!rstn) begin
+            wr_ptr   <= {FIFO_AW{1'b0}};
+            rd_ptr   <= {FIFO_AW{1'b0}};
+            count    <= {AW_CNT{1'b0}};
+            o_data   <= 4'd0;
+            o_last   <= 1'b0;
+            o_valid  <= 1'b0;
+            overflow <= 1'b0;
+        end else begin
+            if (sw_rise) overflow <= 1'b0;
+            if (want_push && !push) overflow <= 1'b1;
+
+            if (push) begin
+                fifo[wr_ptr] <= push_word;
+                wr_ptr       <= wr_ptr + 1'b1;
+            end
+
+            if (pop) begin
+                {o_last, o_data} <= fifo[rd_ptr];
+                o_valid          <= 1'b1;
+                rd_ptr           <= rd_ptr + 1'b1;
+            end else if (o_valid && m_axis_mm2s_tready) begin
+                o_valid          <= 1'b0;
+            end
+
+            case ({push, pop})
+                2'b10:   count <= count + 1'b1;
+                2'b01:   count <= count - 1'b1;
+                default: count <= count;
+            endcase
+        end
+    end
+
+    assign m_axis_mm2s_tdata  = {28'd0, o_data};
+    assign m_axis_mm2s_tkeep  = 4'hF;
+    assign m_axis_mm2s_tlast  = o_last & o_valid;
+    assign m_axis_mm2s_tvalid = o_valid;
+
+endmodule
